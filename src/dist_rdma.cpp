@@ -5,15 +5,21 @@
 //
 // Wire protocol (one message = one RDMA WRITE WITH IMMEDIATE; the immediate carries the message sequence in its
 // low 31 bits and the path in its top bit — 1 = the registered big slot, 0 = a window slot):
-//   sender:   copy the message into its registered TX slot, post WRITE_WITH_IMM (wr_id = the sequence), wait the
-//             send completion;
+//   sender, big path (every send(), and an exchange message too large for the window): copy the message into its
+//             registered TX slot, post WRITE_WITH_IMM (wr_id = the sequence) on the send worker, wait the send
+//             completion;
 //   receiver: the immediate consumes one pre-posted receive token; every completion drained from the receive
 //             queue goes through one dispatcher, whichever wait drained it: it checks the status, re-posts one
 //             token, checks the always-on sequence against this rank's own 64-bit count of peer messages, and
 //             queues the arrival — nothing is dropped. A big-path message is copied out of the registered RX slot
 //             and acknowledged at once; a window message's data stays in its slot;
-//   sender:   waits the acknowledgement before the TX slot may be reused (the peer may still be copying the last
-//             message out of its RX slot), so at most one message is in flight per direction.
+//   sender, big path continued: waits the acknowledgement before the TX slot may be reused (the peer may still be
+//             copying the last message out of its RX slot), so at most one message is in flight per direction;
+//   sender, window path (an exchange message of at most one window slot): posted from the calling thread — no
+//             worker handoff, no acknowledgement. Before copying into TX slot k % N the sender waits the send
+//             completion of message k-N (the reuse guard); every window write is signaled and its completion is
+//             reaped lazily. A message at most as large as the driver's inline limit rides in the WQE, with no
+//             slot and no guard needed.
 // The receive queue is a pool of interchangeable token WQEs (a constant 16), all pointing at a scratch tail past
 // the RX slot: either arrival may consume any token, and the acknowledgement's one byte must never land in a
 // message slot. Every consumed completion re-posts one token at once, so the pool never runs dry — a token missing
@@ -60,6 +66,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -258,6 +265,12 @@ public:
         }
         return true;
     }
+    // The debug invariant behind one-thread-at-a-time send-CQ reaping: do_exchange joins the worker before it
+    // returns, so the worker is idle whenever the caller runs a window exchange.
+    bool idle() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return idle_;
+    }
     std::exception_ptr take_error() {
         std::lock_guard<std::mutex> lock(mutex_);
         return error_;
@@ -361,7 +374,14 @@ public:
             if (wc.byte_len != 1)
                 connection_failed("a " + std::to_string(wc.byte_len) + "-byte completion is neither an "
                                   "acknowledgement nor a message");
-            ++acked_;
+            // The ack carries no sequence: it acknowledges the one big-path message this rank has outstanding
+            // (at most one — the big path is synchronous: send() and do_exchange complete before the next
+            // message). Record it as the acked point rather than counting acks: under mixed window/big-path
+            // traffic the big-path sequences are a sparse subset of the shared counter, so an ack count no
+            // longer equals a message count, and wait_acknowledgement's "acked_ >= sequence" (v1's, kept
+            // verbatim) would never be met. With the window disabled every message is big-path and the acked
+            // point equals the old count exactly.
+            acked_.store(outstanding_large_.load(), std::memory_order_seq_cst);
             note_peer_response();
             return;
         }
@@ -446,9 +466,11 @@ public:
 
     void exchange(std::span<const std::byte> out, std::span<std::byte> in) override { do_exchange(out, in, nullptr, nullptr); }
 
-    // The write is posted to the send worker before on_wire runs, so a caller that computes something over `out`
-    // while the bytes move (the communicator's deferred CRC) gets that overlap for free: on_wire reads `out`, and
-    // the worker's copy of it is a concurrent reader, never a writer. Same bytes, same order, same integrity.
+    // The big path posts the write to the send worker before on_wire runs, so a caller that computes something
+    // over `out` while the bytes move (the communicator's deferred CRC) gets that overlap for free: on_wire reads
+    // `out`, and the worker's copy of it is a concurrent reader, never a writer. The window path copies into its
+    // TX slot and posts before on_wire runs, then overlaps the wire time — the larger part — the same way. Either
+    // way on_wire may read `out`; nothing writes it. Same bytes, same order, same integrity.
     void exchange_overlapped(std::span<const std::byte> out, std::span<std::byte> in, void (*on_wire)(void*),
                              void* context) override {
         do_exchange(out, in, on_wire, context);
@@ -459,6 +481,14 @@ public:
 
     void do_exchange(std::span<const std::byte> out, std::span<std::byte> in, void (*on_wire)(void*), void* context) {
         const std::uint64_t sequence = ++sent_;
+        // Which messages take the window: exchange messages of at most one window slot. Both ranks derive sizes
+        // from shared data and the handshake checks the window configuration, so the choice is symmetric. send()
+        // never takes the window: its contract is full synchronous completion, and the receiver does not infer
+        // the path from the size (the immediate carries it).
+        if (window_slots_ != 0 && out.size() <= window_slot_bytes_) {
+            do_exchange_window(sequence, out, in, on_wire, context);
+            return;
+        }
         sender_->post([this, out, sequence] {
             post_write(sequence, out);
             wait_send_completion(sequence);
@@ -482,6 +512,53 @@ public:
         if (error) std::rethrow_exception(error);
     }
 
+    // The window path, posted from the calling thread: no worker handoff (the worker is idle whenever a window
+    // exchange runs — do_exchange joins it before returning — so send-CQ reaping stays on one thread at a time),
+    // and no acknowledgement: the slot-reuse chain bounds the in-flight messages, and the receiver's always-on
+    // sequence check turns any ordering or slot-reuse violation into a named failure.
+    void do_exchange_window(std::uint64_t sequence, std::span<const std::byte> out, std::span<std::byte> in,
+                            void (*on_wire)(void*), void* context) {
+        assert(sender_->idle() && "the send worker must be idle during a window exchange");
+        std::exception_ptr error;
+        try {
+            // TX-slot reuse guard: the send completion of the last message that used slot sequence % N must be
+            // reaped before copying into it again. Messages 1..N have no previous user of their slot. An inline
+            // write needs no guard (the data rides in the WQE, no slot), but running it unconditionally keeps one
+            // code path; those completions are normally reaped long ago.
+            if (sequence > window_slots_ &&
+                reaped_through_.load(std::memory_order_relaxed) < sequence - window_slots_) {
+                reap_send_completions();  // lazy, non-blocking
+                if (reaped_through_.load(std::memory_order_relaxed) < sequence - window_slots_)
+                    wait_for(send_cq_, send_channel_,
+                             [this, sequence](const ibv_wc& wc) {  // a flush error fails by name here, not at the
+                                 reap_wc(wc);                      // deadline: the guard's wait ends on any error
+                                 return reaped_through_.load(std::memory_order_relaxed) >= sequence - window_slots_;
+                             },
+                             "window send-slot reuse");
+            }
+            const std::uint64_t slot = sequence % window_slots_;
+            const std::uint64_t remote = peer_window_base_ + slot * window_slot_bytes_;
+            const std::uint32_t imm = static_cast<std::uint32_t>(sequence & 0x7fffffffU);  // bit 31 clear = window
+            bytes_sent_ += out.size();
+            if (out.size() <= static_cast<std::size_t>(inline_limit_)) {
+                // Inline: the driver copies the data into the WQE at post time; no slot, no copy.
+                post_write(sequence, out.data(), out.size(), remote, peer_window_rkey_, window_tx_mr_->lkey, imm);
+            } else {
+                auto* slot_ptr = static_cast<std::byte*>(window_tx_) + slot * window_slot_bytes_;
+                std::memcpy(slot_ptr, out.data(), out.size());
+                post_write(sequence, slot_ptr, out.size(), remote, peer_window_rkey_, window_tx_mr_->lkey, imm);
+            }
+            ++window_posted_;
+            reap_send_completions();                   // lazy, non-blocking reap
+            if (on_wire != nullptr) on_wire(context);  // runs while the bytes are on the wire (after the TX copy)
+            receive_window_message(sequence, in);      // no ack: the window replaces the ack leg
+        } catch (...) {
+            error = std::current_exception();
+            abort("RDMA window exchange failed");  // the peer may be waiting: end it at once, root cause below
+        }
+        if (error) std::rethrow_exception(error);
+    }
+
     [[nodiscard]] std::string name() const override { return "rdma"; }
     [[nodiscard]] bool supports_peer_abort() const noexcept override { return true; }
 
@@ -502,7 +579,8 @@ public:
         if (window_slots_ != 0)
             s += " window " + std::to_string(window_slots_) + "x" +
                  std::to_string(window_slot_bytes_ / (1024UL * 1024UL)) + "MiB tokens " +
-                 std::to_string(token_pool);
+                 std::to_string(token_pool) + " posted " + std::to_string(window_posted_.load()) +
+                 " reaped-through " + std::to_string(reaped_through_.load());
         else
             s += " window off";
         s += " received " + std::to_string(received_.load()) + " queue " + std::to_string(queued_.load());
@@ -637,6 +715,8 @@ private:
         }
         peer_rx_base_ = theirs.rx_base;
         peer_rx_rkey_ = theirs.rx_rkey;
+        peer_window_base_ = theirs.window_base;
+        peer_window_rkey_ = theirs.window_rkey;
         const int mtu = std::min(active_mtu_, static_cast<int>(theirs.active_mtu));
         if (mtu < 1 || mtu > 5) fail("bad RDMA path MTU (" + std::to_string(active_mtu_) + " vs " +
                                      std::to_string(theirs.active_mtu) + ")");
@@ -725,29 +805,43 @@ private:
         if (rc != 0) fail("ibv_post_recv failed");
     }
 
-    void post_write(std::uint64_t sequence, std::span<const std::byte> message) {
-        if (message.size() > slot_bytes_)
-            fail("message of " + std::to_string(message.size()) + " bytes exceeds the RDMA slot (" +
-                 std::to_string(slot_bytes_) + "): raise STRIX_RDMA_SLOT_MIB or lower the exchange rows");
-        std::memcpy(tx_, message.data(), message.size());
-        bytes_sent_ += message.size();
-        ibv_sge sge{static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(tx_)),
-                     static_cast<std::uint32_t>(message.size()), tx_mr_->lkey};
+    // One posted write: the data at `source` (a registered buffer — or, for an inline write, any readable memory:
+    // the driver copies it into the WQE at post time), to the peer's `remote_addr` under `remote_rkey`, carrying
+    // `imm` (the sequence in the low 31 bits, the path in the top bit). Signaled: the window's reuse guard needs
+    // the completion of every window write.
+    void post_write(std::uint64_t sequence, const void* source, std::size_t bytes, std::uint64_t remote_addr,
+                    std::uint32_t remote_rkey, std::uint32_t lkey, std::uint32_t imm) {
+        ibv_sge sge{static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(source)),
+                     static_cast<std::uint32_t>(bytes), lkey};
         ibv_send_wr wr{};
         wr.wr_id = sequence;
         wr.sg_list = &sge;
         wr.num_sge = 1;
         wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-        wr.send_flags = IBV_SEND_SIGNALED | (message.size() <= inline_limit_ ? IBV_SEND_INLINE : 0);
-        // The path lives in the immediate's top bit: 1 = this registered-slot (big) path. The low 31 bits carry
-        // the sequence; the receiver checks both against its own count.
-        wr.imm_data = static_cast<std::uint32_t>((sequence & 0x7fffffffU) | 0x80000000U);
-        wr.wr.rdma.remote_addr = peer_rx_base_;
-        wr.wr.rdma.rkey = peer_rx_rkey_;
+        wr.send_flags = IBV_SEND_SIGNALED | (bytes <= static_cast<std::size_t>(inline_limit_) ? IBV_SEND_INLINE : 0);
+        wr.imm_data = imm;
+        wr.wr.rdma.remote_addr = remote_addr;
+        wr.wr.rdma.rkey = remote_rkey;
         ibv_send_wr* bad = nullptr;
         std::lock_guard<std::mutex> lock(qp_mutex_);
         const int rc = ibv_post_send(qp_, &wr, &bad);
         if (rc != 0) connection_failed("ibv_post_send (write) failed");
+    }
+
+    // The big path: copy into the registered TX slot and write to the peer's RX slot; the immediate marks the
+    // big path (bit 31). Every send() and every oversized exchange message goes here, at every size.
+    void post_write(std::uint64_t sequence, std::span<const std::byte> message) {
+        if (message.size() > slot_bytes_)
+            fail("message of " + std::to_string(message.size()) + " bytes exceeds the RDMA slot (" +
+                 std::to_string(slot_bytes_) + "): raise STRIX_RDMA_SLOT_MIB or lower the exchange rows");
+        // This message is now the one awaiting its acknowledgement (the dispatcher records it as the acked
+        // point when the peer's ack lands). Set before the post: the peer can only acknowledge after it
+        // receives the write.
+        outstanding_large_.store(sequence, std::memory_order_seq_cst);
+        std::memcpy(tx_, message.data(), message.size());
+        bytes_sent_ += message.size();
+        post_write(sequence, tx_, message.size(), peer_rx_base_, peer_rx_rkey_, tx_mr_->lkey,
+                   static_cast<std::uint32_t>((sequence & 0x7fffffffU) | 0x80000000U));
     }
 
     void post_acknowledgement(std::uint32_t acknowledged_sequence) {
@@ -859,11 +953,30 @@ private:
                           " ms");
     }
 
+    // One send completion: check the status (a flush error fails by name here, at the thread that drains the
+    // send CQ, not at some later deadline) and fold the wr_id — the sequence of the write it retires — into
+    // reaped_through_. Completions on one QP retire in post order, so the maximum is the reaped-through point.
+    // One thread drains the send CQ at a time (the worker for big-path messages, the caller for window ones;
+    // do_exchange joins the worker before it returns), so the fold needs no lock.
+    void reap_wc(const ibv_wc& wc) {
+        if (wc.status != IBV_WC_SUCCESS) connection_failed("send completion: " + wc_status_text(wc.status));
+        if (wc.wr_id > reaped_through_.load(std::memory_order_relaxed))
+            reaped_through_.store(wc.wr_id, std::memory_order_relaxed);
+    }
+    // Lazy, non-blocking reap: fold whatever send completions have landed into reaped_through_.
+    void reap_send_completions() {
+        ibv_wc wcs[8] = {};
+        const int n = ibv_poll_cq(send_cq_, 8, wcs);
+        if (n < 0) connection_failed("ibv_poll_cq failed");
+        for (int i = 0; i < n; ++i) reap_wc(wcs[i]);
+    }
+
     void wait_send_completion(std::uint64_t sequence) {
-        const ibv_wc wc = wait_for(send_cq_, send_channel_, [sequence](const ibv_wc& candidate) {
+        // reap_wc checks every completion's status; the wait ends at this write's own completion.
+        (void)wait_for(send_cq_, send_channel_, [this, sequence](const ibv_wc& candidate) {
+            reap_wc(candidate);
             return candidate.wr_id == sequence;  // every write is signaled; an ack retires with the next write
         }, "wait_send_completion");
-        if (wc.status != IBV_WC_SUCCESS) connection_failed("send completion: " + wc_status_text(wc.status));
     }
 
     void wait_acknowledgement(std::uint64_t sequence) {
@@ -953,10 +1066,15 @@ private:
     int active_mtu_ = 0;
     std::uint64_t peer_rx_base_ = 0;
     std::uint32_t peer_rx_rkey_ = 0;
+    std::uint64_t peer_window_base_ = 0;  // the peer's RX window bank; 0 when the window is disabled
+    std::uint32_t peer_window_rkey_ = 0;
     std::mutex qp_mutex_;
     std::atomic<std::uint64_t> sent_{0};
     std::atomic<std::uint64_t> acked_{0};
     std::atomic<std::uint64_t> bytes_sent_{0};
+    std::atomic<std::uint64_t> reaped_through_{0};  // send completions reaped through (a wr_id = sequence)
+    std::atomic<std::uint64_t> window_posted_{0};   // window-path messages posted (state())
+    std::atomic<std::uint64_t> outstanding_large_{0};  // the big-path message awaiting its ack; 0 = none
     std::atomic<bool> aborted_{false};
     // The receive pending queue: every arrival the dispatcher queued, waiting for the caller that expects it.
     // Only the calling thread touches the queue (every recv_cq_ wait runs on it); the counters mirror it for
