@@ -14,12 +14,12 @@
 //             once, so it is never lost;
 //   sender:   waits the acknowledgement before the TX slot may be reused (the peer may still be copying the last
 //             message out of its RX slot), so at most one message is in flight per direction.
-// Both pre-posted receive WQEs point at a scratch tail past the RX slot: either arrival may consume either WQE, and
-// the acknowledgement's one byte must never land in the message slot. The message WQE is re-posted at once, when the
-// message completion is taken: the acknowledgement is the backpressure — the peer may not send its next message
-// until this rank acknowledges the current one, and the acknowledgement follows the copy — so an eagerly re-posted
-// WQE can never be consumed before the copy is done, while a WQE missing at the moment the peer's write lands would
-// cost a millisecond-scale RNR retry (min_rnr_timer).
+// The receive queue is a pool of interchangeable token WQEs (a constant 16), all pointing at a scratch tail past
+// the RX slot: either arrival may consume any token, and the acknowledgement's one byte must never land in a
+// message slot. Every consumed completion re-posts one token at once, so the pool never runs dry — a token missing
+// at the moment the peer's write lands would cost a millisecond-scale RNR retry (min_rnr_timer). 16 covers the
+// in-flight bound (at most a couple of window messages, one registered-slot message and one acknowledgement per
+// direction) many times over, and stays under the receive-queue depth.
 //
 // The control-descriptor handshake (RdmaInfo) is version 2: alongside the queue pair's parameters it carries the
 // message-window configuration (a per direction bank of registered slots, STRIX_RDMA_WINDOW_SLOTS x
@@ -194,13 +194,16 @@ RdmaEndpoint find_endpoint(const std::string& control_local_ip) {
 
 // ---- the transport --------------------------------------------------------------------------------------------------
 
-constexpr std::uint64_t imm_wr_id = 1;  // the pre-posted receive the message's immediate consumes
-constexpr std::uint64_t ack_wr_id = 2;  // the pre-posted receive the peer's acknowledgement consumes
+constexpr std::uint64_t token_wr_id = 0;  // every pre-posted receive is an interchangeable token: the opcode classifies an arrival, never the WQE's id
 constexpr std::uint32_t info_magic = 0x314d4452;  // "RDM1"
 constexpr std::uint32_t info_version = 2;  // version 2 adds the message-window fields to RdmaInfo
 constexpr std::uint32_t recv_sge_bytes = 64;      // a small SGE keeps a posted receive to one ring slot
 constexpr std::uint32_t send_depth = 64;
 constexpr std::uint32_t recv_depth = 64;
+// The receive-token pool: a constant, not N+4. The in-flight bound is a couple of window messages plus at most one
+// registered-slot message and one acknowledgement per direction, independent of the window size.
+constexpr std::uint32_t token_pool = 16;
+static_assert(token_pool <= recv_depth);
 constexpr std::uint32_t cq_depth = 512;
 constexpr std::size_t default_slot_bytes = 256UL * 1024UL * 1024UL;  // STRIX_RDMA_SLOT_MIB
 
@@ -308,6 +311,10 @@ public:
                  "): lower STRIX_RDMA_WINDOW_MIB or raise STRIX_RDMA_SLOT_MIB");
         tx_ = allocate(slot_bytes);
         rx_ = allocate(slot_bytes + recv_sge_bytes);  // the message slot plus the scratch tail the receive WQEs use
+        if (window_slots_ != 0) {
+            window_tx_ = allocate(static_cast<std::size_t>(window_slots_) * window_slot_bytes_);
+            window_rx_ = allocate(static_cast<std::size_t>(window_slots_) * window_slot_bytes_);
+        }
         open_queue_pair();
         connect_with_peer();  // QP info over the control descriptor, RTR/RTS, barrier
         post_receives();
@@ -318,6 +325,8 @@ public:
         ::close(control_fd_);
         std::free(tx_);
         std::free(rx_);
+        std::free(window_tx_);
+        std::free(window_rx_);
     }
 
     void send(std::span<const std::byte> message) override {
@@ -338,7 +347,6 @@ public:
             note_peer_response();
             return;
         }
-        post_receive_slot();  // the peer's next WRITE waits (RNR retry) until this rank is ready for it
         const ibv_wc wc = wait_for(recv_cq_, recv_channel_, [this](const ibv_wc& candidate) {
             if (candidate.status != IBV_WC_SUCCESS)
                 connection_failed("receive completion: " + wc_status_text(candidate.status));
@@ -355,12 +363,10 @@ public:
         if (wc.byte_len != message.size())
             connection_failed("the peer sent " + std::to_string(wc.byte_len) + " bytes, this rank expected " +
                               std::to_string(message.size()));
-        // Re-post the message WQE at once: the acknowledgement below is the only thing gating the peer's next
-        // write (it may not send again until this one is acknowledged, and the acknowledgement follows the copy),
-        // so an eagerly re-posted WQE cannot be consumed before the copy is done.
-        post_one_receive(imm_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);
+        // Re-post one token at once: the pool stays full by construction, and a token only ever receives the
+        // acknowledgement's one byte (at the scratch tail), so an eagerly re-posted token cannot disturb the copy.
+        post_one_receive(token_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);
         std::memcpy(message.data(), rx_, message.size());
-        receive_posted_ = true;
         note_peer_response();
         post_acknowledgement(wc.imm_data);
     }
@@ -372,8 +378,7 @@ public:
         if (!pending_.empty()) connection_failed("a second message arrived before receive() took the first");
         pending_.resize(wc.byte_len);
         std::memcpy(pending_.data(), rx_, wc.byte_len);
-        post_one_receive(imm_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);  // eager, as in receive()
-        receive_posted_ = true;
+        post_one_receive(token_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);  // eager, as in receive()
         note_peer_response();
         post_acknowledgement(wc.imm_data);
     }
@@ -430,9 +435,16 @@ public:
     }
 
     [[nodiscard]] std::string state() const override {
-        return "rdma " + endpoint_.device + " gid-index " + std::to_string(endpoint_.gid_index) + " qpn " +
-               std::to_string(qpn_) + " sent " + std::to_string(sent_.load()) + " acked " +
-               std::to_string(acked_.load()) + " bytes " + std::to_string(bytes_sent_.load());
+        std::string s = "rdma " + endpoint_.device + " gid-index " + std::to_string(endpoint_.gid_index) + " qpn " +
+                        std::to_string(qpn_) + " sent " + std::to_string(sent_.load()) + " acked " +
+                        std::to_string(acked_.load()) + " bytes " + std::to_string(bytes_sent_.load());
+        if (window_slots_ != 0)
+            s += " window " + std::to_string(window_slots_) + "x" +
+                 std::to_string(window_slot_bytes_ / (1024UL * 1024UL)) + "MiB tokens " +
+                 std::to_string(token_pool);
+        else
+            s += " window off";
+        return s;
     }
 
 private:
@@ -486,6 +498,18 @@ private:
                             IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
         if (!rx_mr_) fail(std::string("ibv_reg_mr over the ") + std::to_string(slot_bytes_ + recv_sge_bytes) +
                           "-byte RX slot failed (errno " + std::to_string(errno) + "; memlock?)");
+        if (window_slots_ != 0) {
+            const std::size_t window_bytes = static_cast<std::size_t>(window_slots_) * window_slot_bytes_;
+            window_tx_mr_ = ibv_reg_mr(pd_, window_tx_, window_bytes, IBV_ACCESS_LOCAL_WRITE);
+            if (!window_tx_mr_)
+                fail(std::string("ibv_reg_mr over the ") + std::to_string(window_bytes) +
+                     "-byte TX window failed (errno " + std::to_string(errno) + "; memlock?)");
+            window_rx_mr_ = ibv_reg_mr(pd_, window_rx_, window_bytes,
+                                       IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+            if (!window_rx_mr_)
+                fail(std::string("ibv_reg_mr over the ") + std::to_string(window_bytes) +
+                     "-byte RX window failed (errno " + std::to_string(errno) + "; memlock?)");
+        }
 
         ibv_qp_init_attr init{};
         init.send_cq = send_cq_;
@@ -520,8 +544,10 @@ private:
         mine.slot_bytes = slot_bytes_;
         mine.rx_base = reinterpret_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(rx_));
         mine.rx_rkey = rx_mr_->rkey;
-        mine.window_base = 0;
-        mine.window_rkey = 0;
+        mine.window_base = window_slots_ != 0
+                               ? reinterpret_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(window_rx_))
+                               : 0;
+        mine.window_rkey = window_rx_mr_ != nullptr ? window_rx_mr_->rkey : 0;
         mine.window_slot_bytes = window_slot_bytes_;
         mine.window_slots = window_slots_;
         RdmaInfo theirs{};
@@ -619,17 +645,11 @@ private:
     }
 
     void post_receives() {
-        post_one_receive(imm_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);
-        post_one_receive(ack_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);
-        receive_posted_ = true;
-    }
-    // Safety net: the eager re-post in receive()/stash_message() keeps a message WQE posted at all times, so this
-    // only fires if the queue is ever found without one (the acknowledgement gating makes that harmless: the peer's
-    // write would take an RNR retry until the WQE appears).
-    void post_receive_slot() {
-        if (receive_posted_) return;
-        post_one_receive(imm_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);
-        receive_posted_ = true;
+        // The token pool: interchangeable receive WQEs, all at the scratch tail. Every consumed completion re-posts
+        // one token (the receive paths below), so the pool is kept full by construction; a missing token would cost
+        // the peer's next write a millisecond-scale RNR retry.
+        for (std::uint32_t i = 0; i < token_pool; ++i)
+            post_one_receive(token_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);
     }
     void post_one_receive(std::uint64_t wr_id, void* buffer, std::uint32_t bytes, std::uint32_t lkey) {
         ibv_sge sge{static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(buffer)), bytes, lkey};
@@ -645,7 +665,7 @@ private:
     void handle_ack() {
         ++acked_;
         note_peer_response();
-        post_one_receive(ack_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);
+        post_one_receive(token_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);
     }
 
     void post_write(std::uint64_t sequence, std::span<const std::byte> message) {
@@ -831,6 +851,8 @@ private:
 
     void teardown() {
         if (qp_) (void)ibv_destroy_qp(qp_);
+        if (window_rx_mr_) (void)ibv_dereg_mr(window_rx_mr_);
+        if (window_tx_mr_) (void)ibv_dereg_mr(window_tx_mr_);
         if (rx_mr_) (void)ibv_dereg_mr(rx_mr_);
         if (tx_mr_) (void)ibv_dereg_mr(tx_mr_);
         if (recv_cq_) (void)ibv_destroy_cq(recv_cq_);
@@ -840,6 +862,8 @@ private:
         if (pd_) (void)ibv_dealloc_pd(pd_);
         if (context_) (void)ibv_close_device(context_);
         qp_ = nullptr;
+        window_rx_mr_ = nullptr;
+        window_tx_mr_ = nullptr;
         rx_mr_ = nullptr;
         tx_mr_ = nullptr;
         recv_cq_ = nullptr;
@@ -861,6 +885,8 @@ private:
     std::uint64_t window_slot_bytes_ = 0;  // one window slot in bytes; 0 when disabled
     void* tx_ = nullptr;
     void* rx_ = nullptr;
+    void* window_tx_ = nullptr;  // the TX window bank: window_slots_ slots of window_slot_bytes_ bytes
+    void* window_rx_ = nullptr;  // the RX window bank the peer writes into
     ibv_context* context_ = nullptr;
     ibv_pd* pd_ = nullptr;
     ibv_comp_channel* send_channel_ = nullptr;
@@ -869,6 +895,8 @@ private:
     ibv_cq* recv_cq_ = nullptr;
     ibv_mr* tx_mr_ = nullptr;
     ibv_mr* rx_mr_ = nullptr;
+    ibv_mr* window_tx_mr_ = nullptr;
+    ibv_mr* window_rx_mr_ = nullptr;
     ibv_qp* qp_ = nullptr;
     std::uint32_t qpn_ = 0;
     std::uint32_t psn_ = 0;
@@ -880,7 +908,6 @@ private:
     std::atomic<std::uint64_t> acked_{0};
     std::atomic<std::uint64_t> bytes_sent_{0};
     std::atomic<bool> aborted_{false};
-    std::atomic<bool> receive_posted_{false};
     std::vector<std::byte> pending_;  // a message consumed outside receive(), copied out and acknowledged already
     std::unique_ptr<Sender> sender_ = std::make_unique<Sender>();
 };
