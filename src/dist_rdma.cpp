@@ -355,6 +355,9 @@ public:
 
     void send(std::span<const std::byte> message) override {
         const std::uint64_t sequence = ++sent_;
+        // STRIX_RDMA_INJECT=skip-sequence=<n> (test fault): never post; the peer's receive of this message
+        // then times out by name (bounded, no hang).
+        if (injected_skip_ != 0 && sequence == injected_skip_) return;
         post_write(sequence, message);
         wait_send_completion(sequence);
         wait_acknowledgement(sequence);
@@ -481,6 +484,22 @@ public:
 
     void do_exchange(std::span<const std::byte> out, std::span<std::byte> in, void (*on_wire)(void*), void* context) {
         const std::uint64_t sequence = ++sent_;
+        // STRIX_RDMA_INJECT=skip-sequence=<n> (test fault, off by default): this rank never posts message n.
+        // The rest of the exchange still runs, so the failure surfaces by name and bounded: the peer's
+        // always-on sequence check fails when our next message arrives (a window message), or this rank's own
+        // waits time out (a big-path message, whose acknowledgement can never come).
+        if (injected_skip_ != 0 && sequence == injected_skip_) {
+            std::exception_ptr error;
+            try {
+                receive(in);  // the peer's message n still arrives and is consumed
+                if (window_slots_ == 0 || out.size() > window_slot_bytes_) wait_acknowledgement(sequence);
+            } catch (...) {
+                error = std::current_exception();
+                abort("RDMA injected skip");
+            }
+            if (error) std::rethrow_exception(error);
+            return;
+        }
         // Which messages take the window: exchange messages of at most one window slot. Both ranks derive sizes
         // from shared data and the handshake checks the window configuration, so the choice is symmetric. send()
         // never takes the window: its contract is full synchronous completion, and the receiver does not infer
@@ -536,6 +555,8 @@ public:
                              },
                              "window send-slot reuse");
             }
+            assert(sequence <= window_slots_ ||
+                   reaped_through_.load(std::memory_order_relaxed) >= sequence - window_slots_);
             const std::uint64_t slot = sequence % window_slots_;
             const std::uint64_t remote = peer_window_base_ + slot * window_slot_bytes_;
             const std::uint32_t imm = static_cast<std::uint32_t>(sequence & 0x7fffffffU);  // bit 31 clear = window
@@ -768,6 +789,34 @@ private:
         return envcfg::number<int>("STRIX_RDMA_INLINE_BYTES", 256, 0, 1024);
     }
 
+    // STRIX_RDMA_INJECT: test-only fault injection, off by default. A comma-separated list of named faults; the
+    // one implemented is skip-sequence=<n>: this rank never posts message n (the counter still advances), so
+    // "a deliberately skipped sequence fails by name" is testable on hardware — the peer's always-on sequence
+    // check fails when our next message arrives, and a big-path message times out this rank's own waits by
+    // name. An invalid spec fails at open by name.
+    static std::uint64_t inject_skip_sequence() {
+        const char* raw = envcfg::text("STRIX_RDMA_INJECT");
+        if (raw == nullptr || *raw == '\0') return 0;
+        std::uint64_t skip = 0;
+        const std::string spec(raw);
+        std::size_t pos = 0;
+        while (pos <= spec.size()) {
+            const std::size_t comma = spec.find(',', pos);
+            const std::string fault = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            pos = comma == std::string::npos ? spec.size() + 1 : comma + 1;
+            if (fault.empty()) continue;
+            const std::string prefix = "skip-sequence=";
+            if (fault.rfind(prefix, 0) != 0) fail("STRIX_RDMA_INJECT: unknown fault \"" + fault + "\"");
+            const std::string value = fault.substr(prefix.size());
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(value.c_str(), &end, 10);
+            if (value.empty() || end == nullptr || *end != '\0' || parsed == 0ULL)
+                fail("STRIX_RDMA_INJECT: skip-sequence needs a positive integer, got \"" + value + "\"");
+            skip = static_cast<std::uint64_t>(parsed);
+        }
+        return skip;
+    }
+
     static void make_nonblocking(int fd) {
         const int flags = ::fcntl(fd, F_GETFL);
         if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) fail("cannot make the completion channel non-blocking");
@@ -836,7 +885,10 @@ private:
                  std::to_string(slot_bytes_) + "): raise STRIX_RDMA_SLOT_MIB or lower the exchange rows");
         // This message is now the one awaiting its acknowledgement (the dispatcher records it as the acked
         // point when the peer's ack lands). Set before the post: the peer can only acknowledge after it
-        // receives the write.
+        // receives the write. The big path is synchronous, so none may be outstanding: wait_acknowledgement
+        // cleared the previous one before this exchange returned.
+        assert(outstanding_large_.load(std::memory_order_seq_cst) == 0 &&
+               "a big-path message is already awaiting its acknowledgement");
         outstanding_large_.store(sequence, std::memory_order_seq_cst);
         std::memcpy(tx_, message.data(), message.size());
         bytes_sent_ += message.size();
@@ -980,11 +1032,12 @@ private:
     }
 
     void wait_acknowledgement(std::uint64_t sequence) {
-        if (acked_.load() >= sequence) return;  // the ack may have landed while a receive drained it
-        wait_for(recv_cq_, recv_channel_, [this, sequence](const ibv_wc& wc) {
-            on_recv_wc(wc);  // the peer's next message may arrive in the same batch: queue it, never drop it
-            return acked_.load() >= sequence;
-        }, "wait_acknowledgement");
+        if (acked_.load() < sequence)  // the ack may have landed while a receive drained it
+            wait_for(recv_cq_, recv_channel_, [this, sequence](const ibv_wc& wc) {
+                on_recv_wc(wc);  // the peer's next message may arrive in the same batch: queue it, never drop it
+                return acked_.load() >= sequence;
+            }, "wait_acknowledgement");
+        outstanding_large_.store(0, std::memory_order_seq_cst);  // acknowledged; none outstanding now
     }
 
     [[noreturn]] void connection_failed(const std::string& why) {
@@ -1041,6 +1094,7 @@ private:
     std::chrono::milliseconds timeout_;
     std::chrono::microseconds spin_window_ = spin_window();
     int inline_request_ = inline_bytes();
+    std::uint64_t injected_skip_ = inject_skip_sequence();  // STRIX_RDMA_INJECT=skip-sequence=<n>; 0 = off
     std::uint32_t inline_limit_ = 0;
     RdmaEndpoint endpoint_;
     std::size_t slot_bytes_;

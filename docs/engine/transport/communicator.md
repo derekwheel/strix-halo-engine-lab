@@ -107,6 +107,7 @@ way as the other backends.
 | `STRIX_RDMA_DEV` | unset | Use this RDMA device instead of the one found by address. |
 | `STRIX_RDMA_SGID_IP` | unset | Match the GID against this IPv4 address instead of the control connection's local address. |
 | `STRIX_RDMA_GID_INDEX` | unset | Use this GID index (0..255) instead of the one that matches the address. |
+| `STRIX_RDMA_INJECT` | unset | Test-only fault injection: a comma-separated list of named faults. `skip-sequence=N`: this rank never posts message N (the counter still advances), so the peer's always-on sequence check — or, for a big-path message, this rank's own waits — fails by name. Off by default; an invalid spec fails at open. |
 
 ## Automatic USB4 pairing
 
