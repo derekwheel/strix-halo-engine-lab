@@ -3,15 +3,15 @@
 // NICs: the message bytes move NIC-to-NIC (no kernel stack, no socket copies), while the TCP descriptor
 // stays open as the control and liveness channel (QP info exchange, RTS barrier, peer-death detection).
 //
-// Wire protocol (one message = one RDMA WRITE WITH IMMEDIATE into the peer's receive slot):
-//   sender:   copy the message into its registered TX slot, post WRITE_WITH_IMM (imm = the message sequence,
-//             wr_id = the same), wait the send completion;
-//   receiver: the immediate consumes one pre-posted receive WQE; completions are classified by opcode (a received
-//             RDMA WRITE WITH IMMEDIATE is the message, a plain SEND the one-byte acknowledgement — the queue is a
-//             FIFO, so the consumed WQE's id says nothing about which arrival it was); the message is copied out of
-//             the registered RX slot into the caller's span and the acknowledgement is SEND back. A message that
-//             arrives while the rank waits for something else is copied into a pending buffer and acknowledged at
-//             once, so it is never lost;
+// Wire protocol (one message = one RDMA WRITE WITH IMMEDIATE; the immediate carries the message sequence in its
+// low 31 bits and the path in its top bit — 1 = the registered big slot, 0 = a window slot):
+//   sender:   copy the message into its registered TX slot, post WRITE_WITH_IMM (wr_id = the sequence), wait the
+//             send completion;
+//   receiver: the immediate consumes one pre-posted receive token; every completion drained from the receive
+//             queue goes through one dispatcher, whichever wait drained it: it checks the status, re-posts one
+//             token, checks the always-on sequence against this rank's own 64-bit count of peer messages, and
+//             queues the arrival — nothing is dropped. A big-path message is copied out of the registered RX slot
+//             and acknowledged at once; a window message's data stays in its slot;
 //   sender:   waits the acknowledgement before the TX slot may be reused (the peer may still be copying the last
 //             message out of its RX slot), so at most one message is in flight per direction.
 // The receive queue is a pool of interchangeable token WQEs (a constant 16), all pointing at a scratch tail past
@@ -67,6 +67,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -295,6 +296,16 @@ private:
     bool stopped_ = false;
 };
 
+// One entry of the receive pending queue: a message the dispatcher consumed and (on the big path) copied and
+// acknowledged, waiting for the caller that expects it. The window path's data stays in its slot; only the
+// big path's copy rides here.
+struct PendingMessage {
+    std::uint64_t sequence = 0;
+    std::uint32_t bytes = 0;
+    bool big_path = false;        // true: the data is in stash; false: it stays in its window slot
+    std::vector<std::byte> stash; // the big-path copy (the old stash_message semantics)
+};
+
 class RdmaTransport final : public Transport {
 public:
     RdmaTransport(int control_fd, std::chrono::milliseconds timeout, RdmaEndpoint endpoint, std::size_t slot_bytes,
@@ -336,51 +347,101 @@ public:
         wait_acknowledgement(sequence);
     }
 
-    void receive(std::span<std::byte> message) override {
-        if (!pending_.empty()) {
-            // A message that arrived while this rank waited for something else (stash_message): hand it over now.
-            if (message.size() != pending_.size())
-                connection_failed("the peer sent " + std::to_string(pending_.size()) + " bytes, this rank expected " +
-                                  std::to_string(message.size()));
-            std::memcpy(message.data(), pending_.data(), message.size());
-            pending_.clear();
+    // The single receive dispatcher: every completion drained from recv_cq_, whichever wait drained it
+    // (receive(), receive_window_message(), wait_acknowledgement() — there is no recv_cq_ wait outside these
+    // three). It classifies by opcode (the queue is a FIFO: the consumed token's id says nothing about which
+    // arrival it was), checks the status, re-posts one token, checks the always-on sequence against this rank's
+    // own 64-bit count of peer messages, and queues the arrival. Nothing is dropped: a second message in the same
+    // CQ batch is queued like the first. The path comes from the immediate's top bit, never from the size — a
+    // small send() lands in the big slot, and a window message never does.
+    void on_recv_wc(const ibv_wc& wc) {
+        if (wc.status != IBV_WC_SUCCESS) connection_failed("receive completion: " + wc_status_text(wc.status));
+        post_one_receive(token_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);  // tokens carry no data
+        if (wc.opcode == IBV_WC_RECV) {  // a plain SEND: the peer's acknowledgement (the big path only)
+            if (wc.byte_len != 1)
+                connection_failed("a " + std::to_string(wc.byte_len) + "-byte completion is neither an "
+                                  "acknowledgement nor a message");
+            ++acked_;
             note_peer_response();
             return;
         }
-        const ibv_wc wc = wait_for(recv_cq_, recv_channel_, [this](const ibv_wc& candidate) {
-            if (candidate.status != IBV_WC_SUCCESS)
-                connection_failed("receive completion: " + wc_status_text(candidate.status));
-            if (candidate.opcode == IBV_WC_RECV) {  // a plain SEND: the peer's acknowledgement
-                if (candidate.byte_len != 1)
-                    connection_failed("a " + std::to_string(candidate.byte_len) + "-byte completion is neither an "
-                                      "acknowledgement nor a message");
-                handle_ack();
-                return false;
-            }
-            return candidate.opcode == IBV_WC_RECV_RDMA_WITH_IMM;  // a write with immediate: the message
-        }, "receive");
-        if (wc.status != IBV_WC_SUCCESS) connection_failed("receive completion: " + wc_status_text(wc.status));
-        if (wc.byte_len != message.size())
-            connection_failed("the peer sent " + std::to_string(wc.byte_len) + " bytes, this rank expected " +
-                              std::to_string(message.size()));
-        // Re-post one token at once: the pool stays full by construction, and a token only ever receives the
-        // acknowledgement's one byte (at the scratch tail), so an eagerly re-posted token cannot disturb the copy.
-        post_one_receive(token_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);
-        std::memcpy(message.data(), rx_, message.size());
+        // WRITE_WITH_IMM: the message. The immediate carries the sequence in its low 31 bits and the path in its
+        // top bit. The sequence check is always on: any ordering or slot-reuse violation fails here by name, and
+        // the trailer's own sequence check above the transport is the second line of defense.
+        const std::uint64_t expected = ++received_;
+        if ((wc.imm_data & 0x7fffffffU) != static_cast<std::uint32_t>(expected & 0x7fffffffU))
+            connection_failed("sequence mismatch: this rank expects message " + std::to_string(expected) +
+                              ", the peer's completion carries " + std::to_string(wc.imm_data & 0x7fffffffU));
+        if (wc.imm_data & 0x80000000U) {  // big path: copy out of the RX slot and acknowledge at once
+            if (wc.byte_len > slot_bytes_)
+                connection_failed("a " + std::to_string(wc.byte_len) + "-byte message exceeds the RDMA slot");
+            PendingMessage m;
+            m.sequence = expected;
+            m.bytes = wc.byte_len;
+            m.big_path = true;
+            m.stash.resize(wc.byte_len);
+            std::memcpy(m.stash.data(), rx_, wc.byte_len);  // the peer may reuse the slot as soon as this ack lands
+            post_acknowledgement(wc.imm_data);
+            pending_queue_.push_back(std::move(m));
+        } else {  // window path: the data stays in its slot (slot = sequence % N on the full 64-bit value)
+            if (window_slots_ == 0)
+                connection_failed("a window-path message arrived but this rank has no window");
+            if (wc.byte_len > window_slot_bytes_)
+                connection_failed("a " + std::to_string(wc.byte_len) + "-byte message exceeds the window slot");
+            pending_queue_.push_back(PendingMessage{expected, wc.byte_len, false, {}});
+        }
+        ++queued_;
         note_peer_response();
-        post_acknowledgement(wc.imm_data);
     }
 
-    // A message arrived while this rank was waiting for something else — typically the peer's next round trip is
-    // already in flight. Copy it out of the slot now (the peer may reuse the slot as soon as this rank
-    // acknowledges), acknowledge at once, and hand the copy to the next receive().
-    void stash_message(const ibv_wc& wc) {
-        if (!pending_.empty()) connection_failed("a second message arrived before receive() took the first");
-        pending_.resize(wc.byte_len);
-        std::memcpy(pending_.data(), rx_, wc.byte_len);
-        post_one_receive(token_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);  // eager, as in receive()
+    // Pop the queue head for `sequence`, checking the path (when the window is required) and the size, and copy
+    // the message into the caller's span: from the stashed copy on the big path, from its window slot otherwise.
+    void take_pending(std::span<std::byte> message, std::uint64_t sequence, bool require_window) {
+        if (pending_queue_.empty() || pending_queue_.front().sequence != sequence)
+            connection_failed("the receive queue does not hold message " + std::to_string(sequence));
+        if (require_window && pending_queue_.front().big_path)
+            connection_failed("expected message " + std::to_string(sequence) + " on the window, the peer sent it "
+                              "on the big path");
+        const PendingMessage m = std::move(pending_queue_.front());
+        pending_queue_.pop_front();
+        --queued_;
+        if (m.bytes != message.size())
+            connection_failed("the peer sent " + std::to_string(m.bytes) + " bytes, this rank expected " +
+                              std::to_string(message.size()));
+        if (m.big_path) {
+            std::memcpy(message.data(), m.stash.data(), message.size());
+        } else {
+            const std::uint64_t slot = sequence % window_slots_;
+            std::memcpy(message.data(),
+                        static_cast<std::byte*>(window_rx_) + slot * window_slot_bytes_, message.size());
+        }
+        ++consumed_;
         note_peer_response();
-        post_acknowledgement(wc.imm_data);
+    }
+
+    // The next peer message, on either path: it may already be queued (it arrived while this rank waited for
+    // something else), so check the head before waiting.
+    void receive(std::span<std::byte> message) override {
+        const std::uint64_t expected = consumed_.load(std::memory_order_relaxed) + 1;
+        if (pending_queue_.empty() || pending_queue_.front().sequence != expected)
+            wait_for(recv_cq_, recv_channel_, [this, expected](const ibv_wc& wc) {
+                on_recv_wc(wc);
+                return !pending_queue_.empty() && pending_queue_.front().sequence == expected;
+            }, "receive");
+        take_pending(message, expected, false);
+    }
+
+    // The window path's receive half: wait for message `sequence` (the one this rank just posted) on the window
+    // path, then copy it out of its slot. No acknowledgement is posted: the window's correctness rests on the
+    // slot-reuse chain (the peer posts message k+N only after N-2 of our exchanges have returned), and the
+    // always-on sequence check turns any violation into a named failure.
+    void receive_window_message(std::uint64_t sequence, std::span<std::byte> message) {
+        if (pending_queue_.empty() || pending_queue_.front().sequence != sequence)
+            wait_for(recv_cq_, recv_channel_, [this, sequence](const ibv_wc& wc) {
+                on_recv_wc(wc);
+                return !pending_queue_.empty() && pending_queue_.front().sequence == sequence;
+            }, "receive");
+        take_pending(message, sequence, true);
     }
 
     void exchange(std::span<const std::byte> out, std::span<std::byte> in) override { do_exchange(out, in, nullptr, nullptr); }
@@ -444,6 +505,7 @@ public:
                  std::to_string(token_pool);
         else
             s += " window off";
+        s += " received " + std::to_string(received_.load()) + " queue " + std::to_string(queued_.load());
         return s;
     }
 
@@ -662,11 +724,6 @@ private:
         const int rc = ibv_post_recv(qp_, &wr, &bad);
         if (rc != 0) fail("ibv_post_recv failed");
     }
-    void handle_ack() {
-        ++acked_;
-        note_peer_response();
-        post_one_receive(token_wr_id, scratch(), recv_sge_bytes, rx_mr_->lkey);
-    }
 
     void post_write(std::uint64_t sequence, std::span<const std::byte> message) {
         if (message.size() > slot_bytes_)
@@ -682,7 +739,9 @@ private:
         wr.num_sge = 1;
         wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
         wr.send_flags = IBV_SEND_SIGNALED | (message.size() <= inline_limit_ ? IBV_SEND_INLINE : 0);
-        wr.imm_data = static_cast<std::uint32_t>(sequence & 0xffffffffU);
+        // The path lives in the immediate's top bit: 1 = this registered-slot (big) path. The low 31 bits carry
+        // the sequence; the receiver checks both against its own count.
+        wr.imm_data = static_cast<std::uint32_t>((sequence & 0x7fffffffU) | 0x80000000U);
         wr.wr.rdma.remote_addr = peer_rx_base_;
         wr.wr.rdma.rkey = peer_rx_rkey_;
         ibv_send_wr* bad = nullptr;
@@ -808,18 +867,9 @@ private:
     }
 
     void wait_acknowledgement(std::uint64_t sequence) {
-        if (acked_.load() >= sequence) return;  // the ack may have landed while receive() drained it
-        wait_for(recv_cq_, recv_channel_, [this, sequence](const ibv_wc& candidate) {
-            if (candidate.status != IBV_WC_SUCCESS)
-                connection_failed("receive completion: " + wc_status_text(candidate.status));
-            if (candidate.opcode == IBV_WC_RECV) {  // a plain SEND: the acknowledgement this wait is for
-                if (candidate.byte_len != 1)
-                    connection_failed("a " + std::to_string(candidate.byte_len) + "-byte completion is neither an "
-                                      "acknowledgement nor a message");
-                handle_ack();
-            } else if (candidate.opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
-                stash_message(candidate);  // the peer's next message is already in flight; never lose it
-            }
+        if (acked_.load() >= sequence) return;  // the ack may have landed while a receive drained it
+        wait_for(recv_cq_, recv_channel_, [this, sequence](const ibv_wc& wc) {
+            on_recv_wc(wc);  // the peer's next message may arrive in the same batch: queue it, never drop it
             return acked_.load() >= sequence;
         }, "wait_acknowledgement");
     }
@@ -908,7 +958,13 @@ private:
     std::atomic<std::uint64_t> acked_{0};
     std::atomic<std::uint64_t> bytes_sent_{0};
     std::atomic<bool> aborted_{false};
-    std::vector<std::byte> pending_;  // a message consumed outside receive(), copied out and acknowledged already
+    // The receive pending queue: every arrival the dispatcher queued, waiting for the caller that expects it.
+    // Only the calling thread touches the queue (every recv_cq_ wait runs on it); the counters mirror it for
+    // state(), which other threads read.
+    std::deque<PendingMessage> pending_queue_;
+    std::atomic<std::uint64_t> received_{0};  // this rank's count of peer messages arrived (the sequence check)
+    std::atomic<std::uint64_t> consumed_{0};  // the count handed to callers (receive()/receive_window_message())
+    std::atomic<std::uint32_t> queued_{0};    // pending_queue_.size(), mirrored for state()
     std::unique_ptr<Sender> sender_ = std::make_unique<Sender>();
 };
 
