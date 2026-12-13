@@ -96,6 +96,31 @@ way as the other backends.
   exchange message stays on the big path at every size. Env can differ per rank, so the handshake checks the
   window configuration and a mismatch fails at open by name. Memory: slots × size × 2 directions (32 MiB at the
   defaults).
+- **Zero-copy registered regions** (`STRIX_RDMA_DIRECT`, default on): a caller that registers its staging
+  (`Transport::register_direct`, collective: both ranks agree or both decline, with one receipt line) has its
+  messages written by the NIC straight from the sender's buffer into the receiver's, at the same offset, without
+  the window/big-path copies. A message goes zero-copy only with the peer's grant for it: an 8-byte inline RDMA
+  write into this rank's grant word, ordered ahead of the peer's later data on the same queue pair; the receiver
+  grants only buffers it knows are free. Without the grant (after `STRIX_RDMA_DIRECT_WAIT_US`) the message takes
+  the window or big path, never an error. Immediate bit 30 marks a zero-copy write (30 sequence bits remain; the
+  always-on check compares them modulo 2^30). Messages under `STRIX_RDMA_DIRECT_MIN_BYTES` stay on the ordinary
+  path on both ranks. The registered regions come from engine-owned anonymous pages (`host_pin::allocate_io`):
+  with `HSA_USERPTR_FOR_PAGED_MEM=0` the runtime's driver pages cannot be pinned by the NIC (`EFAULT`), nor
+  exported as dma-buf. Users:
+  - the communicator's host path (`send_host_` / `receive_host_`): registered at the first host-path exchange;
+    the grant is the exchange's own number (the receive buffer is free then), and the sender waits for its own send
+    completion before returning (one send buffer, rewritten by every exchange);
+  - the DS41 decode Channel (`ChannelOptions::zero_copy`; `STRIX_DS41_PF_XPORT_DIRECT=0` declines): the grant is
+    `max(s, released + slots)`, where `released` is the last receive slot whose consumers retired on the channel
+    stream before this publication; the channel keeps one spare physical slot, so the GPU refills a send slot only
+    after the next receive flag, which proves the peer received it, and the sender does not wait for its send
+    completion (waiting cost ~18 us per decode exchange, measured).
+
+  Measured 2026-12-13, 25G pair, same binary with the switch off/on: `strix-dist-gpu-probe` (host path,
+  pair-maximum p50, 3 rounds): 64 B 21.1 -> 20.6 us, 20 KB 35.3 -> 34.6, 87 KiB 153.5 -> 95.8 (-38%), 160 KB
+  167.9 -> 151.5 (-10%), 1 MB 560.1 -> 518.0 (-8%), p90 lower at every size. DS41 decode Channel (per-exchange
+  trace, 118,179 exchanges): transfer after both ranks produced 34.3 -> 29.9 us mean, 34.0 -> 27.5 median; decode
+  tok/s unchanged within noise (-0.08%), replies identical; ~94% of messages zero-copy.
 - **Control channel**: the TCP connection opened first carries the queue pair exchange and the ready barrier,
   then stays open so a dead peer is noticed without waiting for an RDMA timeout.
 - **Device and GID**: chosen by address. The rank takes the local address of its control connection and looks
@@ -118,6 +143,9 @@ way as the other backends.
 | `STRIX_RDMA_WINDOW_MIB` | 4 | One message-window slot in MiB (0..256; 0 disables the window: every message then takes the registered-slot path exactly as version 1). Must be at most `STRIX_RDMA_SLOT_MIB` and match on both ranks; the handshake checks it. |
 | `STRIX_RDMA_WINDOW_SLOTS` | 4 | Message-window slots per direction (2..16; no power-of-two requirement — the receiver keeps its own 64-bit sequence and checks the immediate against it). Must match on both ranks; the handshake checks it. |
 | `STRIX_RDMA_SPIN_US` | 10 | Microseconds a wait polls the completion queue before blocking on completion events (0..1000000; 0 blocks at once). A longer spin keeps one core per rank busy during every wait that outlasts it. Measured 2026-12-13 (DS41 decode A/B, 25G pair): 300-1000 saves ~4-5 us per 20 KB+ exchange at the transport (probe p50, -15% at 20 KB) but converts to only ~+0.5-0.8% engine decode, at ~+9% engine CPU over the study; output token-identical in every arm. |
+| `STRIX_RDMA_DIRECT` | 1 | Zero-copy registered regions (see above). 0: no region is registered and every message takes the window or big path, exactly as before. |
+| `STRIX_RDMA_DIRECT_MIN_BYTES` | 32768 | Smaller messages keep the ordinary path on both ranks (little copy to save; the grant costs a work request). |
+| `STRIX_RDMA_DIRECT_WAIT_US` | 5 | How long a sender waits for a missing grant before taking the ordinary path (0..1000; 0: never waits). |
 | `STRIX_RDMA_INLINE_BYTES` | 256 | Largest payload posted inline in the work request, which saves the NIC a DMA read (0..1024; 0 never inlines; the driver may grant less). |
 | `STRIX_RDMA_QP_TIMEOUT` | 14 | Queue pair ACK timeout exponent: 4.096 us x 2^n per attempt (0..31). |
 | `STRIX_RDMA_DEV` | unset | Use this RDMA device instead of the one found by address. |
