@@ -77,11 +77,25 @@ TCP: `rdma-listen:PORT` on one rank and `rdma-connect:HOST:PORT` on the other, w
 on the RDMA-capable link. `strix-dist-tcp-probe rdma-listen PORT` / `rdma-connect HOST PORT` measures it the same
 way as the other backends.
 
-- **Wire protocol**: each message is copied into a registered send slot and posted as one RDMA WRITE WITH
-  IMMEDIATE into the peer's registered receive slot (the immediate carries the sequence). The receiver copies
-  the message out and answers with a one-byte SEND; the sender reuses its slot only after that acknowledgement,
-  so at most one message is in flight per direction. A message that arrives while the rank waits for something
-  else is copied to a pending buffer and acknowledged at once. The 64-byte trailer and its CRC are unchanged.
+- **Wire protocol**: each message is one RDMA WRITE WITH IMMEDIATE; the immediate carries the message sequence
+  in its low 31 bits and the path in its top bit (1 = the registered big slot, 0 = a window slot). The big path
+  copies the message into a registered send slot and posts to the peer's registered receive slot; the receiver
+  copies it out and answers with a one-byte SEND; the sender reuses its slot only after that acknowledgement, so
+  at most one message is in flight per direction on this path. Every completion drained from the receive queue
+  goes through one dispatcher, whichever wait drained it: it re-posts one receive token, checks the sequence
+  against the rank's own 64-bit count — always on, so a violation fails by name — and queues the arrival; a
+  message that arrives while the rank waits for something else is never lost. The 64-byte trailer and its CRC
+  are unchanged.
+- **Message window**: exchange messages of at most one window slot skip the acknowledgement: a per-direction
+  bank of `STRIX_RDMA_WINDOW_SLOTS` slots of `STRIX_RDMA_WINDOW_MIB` MiB each is registered alongside the big
+  slots, the write is posted from the calling thread (no worker handoff), and the TX slot is reused only after
+  the send completion of the message N slots back (the reuse guard). Correctness rests on the synchronous
+  exchange contract plus the always-on sequence check; the receive-token pool is a constant 16, many times the
+  in-flight bound. `STRIX_RDMA_WINDOW_MIB=0` disables the window: every message then takes the big path exactly
+  as version 1. `send()` never takes the window (its contract is full synchronous completion), and an oversized
+  exchange message stays on the big path at every size. Env can differ per rank, so the handshake checks the
+  window configuration and a mismatch fails at open by name. Memory: slots × size × 2 directions (32 MiB at the
+  defaults).
 - **Control channel**: the TCP connection opened first carries the queue pair exchange and the ready barrier,
   then stays open so a dead peer is noticed without waiting for an RDMA timeout.
 - **Device and GID**: chosen by address. The rank takes the local address of its control connection and looks
@@ -101,7 +115,9 @@ way as the other backends.
 | Setting | Default | Meaning |
 |---|---|---|
 | `STRIX_RDMA_SLOT_MIB` | 256 | Size of each registered message slot in MiB (1..1048576). It must hold the largest single message; a larger one fails at send naming this setting. Both slots are pinned for the life of the transport. |
-| `STRIX_RDMA_SPIN_US` | 10 | Microseconds a wait polls the completion queue before blocking on completion events (0..1000000; 0 blocks at once). |
+| `STRIX_RDMA_WINDOW_MIB` | 4 | One message-window slot in MiB (0..256; 0 disables the window: every message then takes the registered-slot path exactly as version 1). Must be at most `STRIX_RDMA_SLOT_MIB` and match on both ranks; the handshake checks it. |
+| `STRIX_RDMA_WINDOW_SLOTS` | 4 | Message-window slots per direction (2..16; no power-of-two requirement — the receiver keeps its own 64-bit sequence and checks the immediate against it). Must match on both ranks; the handshake checks it. |
+| `STRIX_RDMA_SPIN_US` | 10 | Microseconds a wait polls the completion queue before blocking on completion events (0..1000000; 0 blocks at once). A longer spin keeps one core per rank busy during every wait that outlasts it. Measured 2026-12-13 (DS41 decode A/B, 25G pair): 300-1000 saves ~4-5 us per 20 KB+ exchange at the transport (probe p50, -15% at 20 KB) but converts to only ~+0.5-0.8% engine decode, at ~+9% engine CPU over the study; output token-identical in every arm. |
 | `STRIX_RDMA_INLINE_BYTES` | 256 | Largest payload posted inline in the work request, which saves the NIC a DMA read (0..1024; 0 never inlines; the driver may grant less). |
 | `STRIX_RDMA_QP_TIMEOUT` | 14 | Queue pair ACK timeout exponent: 4.096 us x 2^n per attempt (0..31). |
 | `STRIX_RDMA_DEV` | unset | Use this RDMA device instead of the one found by address. |

@@ -1696,6 +1696,7 @@ Removal candidates, not proven dead.
 | `STRIX_PROBE_DEPTH` | number | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_DIAG` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_GAPS_US` | text | site | diagnostic | **UNDOCUMENTED** |
+| `STRIX_PROBE_GAP_BEFORE_EXCHANGE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_GPU_LINKS` | number | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_HOT_GAP` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_ITERATIONS` | number | site | diagnostic | **UNDOCUMENTED** |
@@ -2033,6 +2034,8 @@ Removal candidates, not proven dead.
 | `STRIX_RDMA_SGID_IP` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_SLOT_MIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_SPIN_US` | number | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_WINDOW_MIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_WINDOW_SLOTS` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RECURRENT_STATE` | text | site | fast | `docs/engine/recurrent-state.md` |
 | `STRIX_RECURRENT_STATE_ACCUM` | text | site | turbo | `docs/engine/recurrent-state.md` |
 | `STRIX_RESIDENT_ATTENTION_WEIGHT_RECEIPT` | flag | off | unclassified | **UNDOCUMENTED** |
