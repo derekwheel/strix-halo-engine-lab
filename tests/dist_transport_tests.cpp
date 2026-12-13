@@ -9,9 +9,13 @@
 //  - the same exchanges over non-blocking descriptors (the USB4 transport's own setting), and the eager path
 //    (STRIX_DIST_USB4_EAGER) with parts far larger than the socket buffers: partial reads and writes on every
 //    stream, both ranks writing at once;
-//  - an abort from another thread ends a pending eager receive at once, and the peer sees the streams close.
+//  - an abort from another thread ends a pending eager receive at once, and the peer sees the streams close;
+//  - the opt-in zero-copy calls (register_direct, exchange_direct, direct_capable): a backend without them declines
+//    and exchange_direct is plain exchange(), and the borrowing wrapper forwards every one of them (a wrapper that
+//    drops them would turn zero-copy off without any other symptom).
 
 #include "strix/dist/communicator.hpp"
+#include "../src/xport/borrowed_transport.hpp"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -23,7 +27,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
+#include <span>
 #include <exception>
 #include <iostream>
 #include <fstream>
@@ -393,7 +399,72 @@ void test_eager_hint() {
     }
 }
 
+// A host transport that records the zero-copy calls it receives (and copies `out` into `in` for an exchange).
+class RecordingTransport final : public strix::dist::Transport {
+public:
+    void send(std::span<const std::byte>) override {}
+    void receive(std::span<std::byte>) override {}
+    void exchange(std::span<const std::byte> out, std::span<std::byte> in) override {
+        ++exchanges;
+        std::copy(out.begin(), out.end(), in.begin());
+    }
+    int register_direct(std::span<const std::byte> tx, std::span<std::byte> rx) override {
+        registered_tx = tx.size();
+        registered_rx = rx.size();
+        return 3;
+    }
+    void unregister_direct(int id) override { unregistered = id; }
+    [[nodiscard]] bool direct_capable() const noexcept override { return true; }
+    void exchange_direct(std::span<const std::byte> out, std::span<std::byte> in, std::uint64_t s, std::uint64_t g,
+                         bool r) override {
+        ++direct;
+        sequence = s;
+        grant = g;
+        reuse_ordered = r;
+        exchange(out, in);
+    }
+    [[nodiscard]] std::string name() const override { return "recording"; }
+    int exchanges = 0, direct = 0, unregistered = -1;
+    std::size_t registered_tx = 0, registered_rx = 0;
+    std::uint64_t sequence = 0, grant = 0;
+    bool reuse_ordered = false;
+};
+class PlainTransport final : public strix::dist::Transport {
+public:
+    void send(std::span<const std::byte>) override {}
+    void receive(std::span<std::byte>) override {}
+    void exchange(std::span<const std::byte> out, std::span<std::byte> in) override {
+        ++exchanges;
+        std::copy(out.begin(), out.end(), in.begin());
+    }
+    [[nodiscard]] std::string name() const override { return "plain"; }
+    int exchanges = 0;
+};
+
+void test_direct_calls() {
+    std::vector<std::byte> tx(64, std::byte{7}), rx(64);
+    PlainTransport plain;
+    expect(!plain.direct_capable() && plain.register_direct(tx, rx) == -1, "a backend without zero-copy declines it");
+    plain.exchange_direct(tx, rx, 1, 1);
+    expect(plain.exchanges == 1 && rx == tx, "exchange_direct on a backend without zero-copy is plain exchange()");
+
+    RecordingTransport recording;
+    strix::xport::BorrowedTransport<> borrowed(recording);
+    expect(borrowed.direct_capable(), "the borrowing wrapper forwards direct_capable()");
+    expect(borrowed.register_direct(tx, std::span<std::byte>(rx).first(32)) == 3 && recording.registered_tx == 64 &&
+               recording.registered_rx == 32, "the borrowing wrapper forwards register_direct() and its regions");
+    std::fill(rx.begin(), rx.end(), std::byte{0});
+    borrowed.exchange_direct(tx, rx, 41, 44, true);
+    expect(recording.direct == 1 && recording.sequence == 41 && recording.grant == 44 && recording.reuse_ordered && rx == tx,
+           "the borrowing wrapper forwards exchange_direct() with its sequence, grant and reuse ordering");
+    borrowed.exchange_direct(tx, rx, 42, 44);
+    expect(recording.direct == 2 && !recording.reuse_ordered, "exchange_direct() defaults to waiting for the send (reuse_ordered false)");
+    borrowed.unregister_direct(3);
+    expect(recording.unregistered == 3, "the borrowing wrapper forwards unregister_direct()");
+}
+
 int main() try {
+    test_direct_calls();
     test_worker_affinity();
     test_invalid_affinity_closes_owned_descriptors();
     ::signal(SIGPIPE, SIG_IGN); // sockets raise SIGPIPE when the peer is gone; the stream device returns an error
