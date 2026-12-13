@@ -65,6 +65,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -79,6 +80,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -216,6 +218,13 @@ constexpr std::uint32_t cq_depth = 512;
 constexpr std::size_t default_slot_bytes = 256UL * 1024UL * 1024UL;  // STRIX_RDMA_SLOT_MIB
 
 // What the two ranks tell each other over the control descriptor before the queue pairs meet.
+// The immediate of every message write: the sender sequence in the low 30 bits (checked against the receiver 64-bit
+// count modulo 2^30), bit 31 = big path (acknowledged), bit 30 = zero-copy (written into the caller own buffer),
+// neither = window.
+constexpr std::uint32_t kImmSequence = 0x3fffffffU;
+constexpr std::uint32_t kImmDirect = 0x40000000U;
+constexpr std::uint32_t kImmBig = 0x80000000U;
+
 struct RdmaInfo {
     std::uint32_t magic;
     std::uint32_t version;
@@ -317,9 +326,26 @@ struct PendingMessage {
     std::uint32_t bytes = 0;
     bool big_path = false;        // true: the data is in stash; false: it stays in its window slot
     std::vector<std::byte> stash; // the big-path copy (the old stash_message semantics)
+    bool direct = false;          // zero-copy: the data is already in the caller's registered receive buffer
 };
 
 class RdmaTransport final : public Transport {
+    // A zero-copy registered pair (register_direct): this rank's regions, the peer's RX region and grant word.
+    struct DirectRegion {
+        bool active = false;
+        const std::byte* tx = nullptr;
+        std::size_t tx_bytes = 0;
+        std::byte* rx = nullptr;
+        std::size_t rx_bytes = 0;
+        ibv_mr* tx_mr = nullptr;
+        ibv_mr* rx_mr = nullptr;
+        std::uint64_t peer_rx = 0;
+        std::uint32_t peer_rx_rkey = 0;
+        std::uint64_t peer_grant_addr = 0;
+        std::uint32_t peer_grant_rkey = 0;
+        std::uint64_t grant_sent = 0;  // the last grant this rank wrote to the peer
+    };
+
 public:
     RdmaTransport(int control_fd, std::chrono::milliseconds timeout, RdmaEndpoint endpoint, std::size_t slot_bytes,
                   std::uint32_t window_slots, std::uint64_t window_slot_bytes)
@@ -391,10 +417,19 @@ public:
         // top bit. The sequence check is always on: any ordering or slot-reuse violation fails here by name, and
         // the trailer's own sequence check above the transport is the second line of defense.
         const std::uint64_t expected = ++received_;
-        if ((wc.imm_data & 0x7fffffffU) != static_cast<std::uint32_t>(expected & 0x7fffffffU))
+        if ((wc.imm_data & kImmSequence) != static_cast<std::uint32_t>(expected & kImmSequence))
             connection_failed("sequence mismatch: this rank expects message " + std::to_string(expected) +
-                              ", the peer's completion carries " + std::to_string(wc.imm_data & 0x7fffffffU));
-        if (wc.imm_data & 0x80000000U) {  // big path: copy out of the RX slot and acknowledge at once
+                              ", the peer's completion carries " + std::to_string(wc.imm_data & kImmSequence));
+        if (wc.imm_data & kImmDirect) {  // zero-copy: the peer's NIC wrote the data into the caller's own buffer
+            if (!direct_active())
+                connection_failed("a direct message arrived but this rank has no registered region");
+            pending_queue_.push_back(PendingMessage{expected, wc.byte_len, false, {}, true});
+            ++direct_received_;
+            ++queued_;
+            note_peer_response();
+            return;
+        }
+        if (wc.imm_data & kImmBig) {  // big path: copy out of the RX slot and acknowledge at once
             if (wc.byte_len > slot_bytes_)
                 connection_failed("a " + std::to_string(wc.byte_len) + "-byte message exceeds the RDMA slot");
             PendingMessage m;
@@ -430,7 +465,13 @@ public:
         if (m.bytes != message.size())
             connection_failed("the peer sent " + std::to_string(m.bytes) + " bytes, this rank expected " +
                               std::to_string(message.size()));
-        if (m.big_path) {
+        if (m.direct) {
+            // The peer's NIC wrote it at the offset of this rank's own buffer (symmetric layouts); a buffer outside
+            // every registered RX region cannot have received it.
+            if (!in_direct_rx(message))
+                connection_failed("message " + std::to_string(sequence) + " arrived zero-copy, but this rank's "
+                                  "receive buffer is outside its registered region");
+        } else if (m.big_path) {
             std::memcpy(message.data(), m.stash.data(), message.size());
         } else {
             const std::uint64_t slot = sequence % window_slots_;
@@ -558,7 +599,7 @@ public:
                    reaped_through_.load(std::memory_order_relaxed) >= sequence - window_slots_);
             const std::uint64_t slot = sequence % window_slots_;
             const std::uint64_t remote = peer_window_base_ + slot * window_slot_bytes_;
-            const std::uint32_t imm = static_cast<std::uint32_t>(sequence & 0x7fffffffU);  // bit 31 clear = window
+            const std::uint32_t imm = static_cast<std::uint32_t>(sequence & kImmSequence);  // bits 30-31 clear = window
             bytes_sent_ += out.size();
             if (out.size() <= static_cast<std::size_t>(inline_limit_)) {
                 // Inline: the driver copies the data into the WQE at post time; no slot, no copy.
@@ -575,6 +616,143 @@ public:
         } catch (...) {
             error = std::current_exception();
             abort("RDMA window exchange failed");  // the peer may be waiting: end it at once, root cause below
+        }
+        if (error) std::rethrow_exception(error);
+    }
+
+    // Zero-copy registered regions (design: Phase 1b). Registration is collective: both ranks swap what they
+    // registered over this transport and agree, or both decline.
+    int register_direct(std::span<const std::byte> tx, std::span<std::byte> rx) override {
+        struct Info {
+            std::uint32_t magic, ok, slot, rx_rkey;
+            std::uint64_t rx_base, rx_bytes, tx_bytes, grant_addr;
+            std::uint32_t grant_rkey, pad;
+        };
+        static_assert(sizeof(Info) == 56);
+        int slot = -1;
+        for (int i = 0; i < kDirectRegions; ++i)
+            if (!direct_[static_cast<std::size_t>(i)].active) { slot = i; break; }
+        DirectRegion r;
+        bool ok = direct_enabled_ && slot >= 0 && !tx.empty() && !rx.empty() && inline_limit_ >= 8;
+        if (ok && grant_page_ == nullptr) {
+            grant_page_ = static_cast<std::uint64_t*>(allocate(4096));
+            std::memset(grant_page_, 0, 4096);
+            grant_mr_ = ibv_reg_mr(pd_, grant_page_, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+            ok = grant_mr_ != nullptr;
+        }
+        const char* failed_call = "";
+        int failed_errno = 0;
+        if (!ok && grant_page_ != nullptr && grant_mr_ == nullptr) { failed_call = "grant"; failed_errno = errno; }
+        if (ok) {
+            // LOCAL_WRITE on the send region too: some providers refuse a zero-access user MR.
+            r.tx_mr = ibv_reg_mr(pd_, const_cast<std::byte*>(tx.data()), tx.size(), IBV_ACCESS_LOCAL_WRITE);
+            if (r.tx_mr == nullptr) { failed_call = "tx"; failed_errno = errno; }
+            r.rx_mr = ibv_reg_mr(pd_, rx.data(), rx.size(), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+            if (r.rx_mr == nullptr && failed_errno == 0) { failed_call = "rx"; failed_errno = errno; }
+            ok = r.tx_mr != nullptr && r.rx_mr != nullptr;
+        }
+        if (ok) __atomic_store_n(&grant_page_[slot], std::uint64_t{0}, __ATOMIC_RELEASE);  // before the peer learns it
+        Info mine{kDirectMagic, ok ? 1U : 0U, static_cast<std::uint32_t>(slot), ok ? r.rx_mr->rkey : 0U,
+                  static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(rx.data())), rx.size(), tx.size(),
+                  ok ? static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(grant_page_ + slot)) : 0U,
+                  ok ? grant_mr_->rkey : 0U, 0U};
+        Info peer{};
+        exchange(std::as_bytes(std::span(&mine, 1)), std::as_writable_bytes(std::span(&peer, 1)));
+        const bool agreed = ok && peer.magic == kDirectMagic && peer.ok == 1U && peer.slot == mine.slot &&
+                            peer.rx_bytes == rx.size() && peer.tx_bytes == tx.size();
+        if (!agreed) {
+            if (r.tx_mr) (void)ibv_dereg_mr(r.tx_mr);
+            if (r.rx_mr) (void)ibv_dereg_mr(r.rx_mr);
+            if (*failed_call)
+                std::fprintf(stderr, "rdma: zero-copy %s registration failed: %s (tx %p + %zu: %s, rx %p + %zu: %s)\n",
+                             failed_call, std::strerror(failed_errno), static_cast<const void*>(tx.data()), tx.size(),
+                             r.tx_mr ? "ok" : "failed", static_cast<void*>(rx.data()), rx.size(), r.rx_mr ? "ok" : "failed");
+            std::fprintf(stderr, "rdma: zero-copy region declined (%s; this rank %s, peer %s)\n",
+                         !direct_enabled_ ? "STRIX_RDMA_DIRECT=0" : slot < 0 ? "no free region" :
+                         inline_limit_ < 8 ? "no inline grant" : !ok ? "registration failed" :
+                         peer.ok != 1U ? "the peer declined" : "the peer's regions differ",
+                         ok ? "ready" : "not ready", peer.ok == 1U ? "ready" : "not ready");
+            return -1;
+        }
+        r.active = true;
+        r.tx = tx.data();
+        r.tx_bytes = tx.size();
+        r.rx = rx.data();
+        r.rx_bytes = rx.size();
+        r.peer_rx = peer.rx_base;
+        r.peer_rx_rkey = peer.rx_rkey;
+        r.peer_grant_addr = peer.grant_addr;
+        r.peer_grant_rkey = peer.grant_rkey;
+        direct_[static_cast<std::size_t>(slot)] = r;
+        std::fprintf(stderr, "rdma: zero-copy region %d registered (tx %zu bytes, rx %zu bytes)\n", slot, tx.size(), rx.size());
+        return slot;
+    }
+    [[nodiscard]] bool direct_capable() const noexcept override { return direct_enabled_; }
+    void unregister_direct(int id) override {
+        if (id < 0 || id >= kDirectRegions) return;
+        auto& r = direct_[static_cast<std::size_t>(id)];
+        if (!r.active) return;
+        if (r.tx_mr) (void)ibv_dereg_mr(r.tx_mr);
+        if (r.rx_mr) (void)ibv_dereg_mr(r.rx_mr);
+        r = DirectRegion{};
+    }
+    void exchange_direct(std::span<const std::byte> out, std::span<std::byte> in, std::uint64_t sequence,
+                         std::uint64_t grant) override {
+        const int id = direct_pair(out, in);
+        // Below STRIX_RDMA_DIRECT_MIN_BYTES there is little copy to save and the grant costs a WQE: both ranks see
+        // the same size, so both skip the grant and the direct write for it.
+        if (id < 0 || out.size() < direct_min_bytes_) {
+            do_exchange(out, in, nullptr, nullptr);
+            return;
+        }
+        auto& r = direct_[static_cast<std::size_t>(id)];
+        std::exception_ptr error;
+        try {
+            // 1. This rank's grant, before any data of this exchange: RC orders it ahead of everything posted later.
+            if (grant > r.grant_sent) {
+                post_grant(r, grant);
+                r.grant_sent = grant;
+            }
+        } catch (...) {
+            error = std::current_exception();
+            abort("RDMA grant failed");
+        }
+        if (error) std::rethrow_exception(error);
+        // 2. Direct only with the peer's grant for this message (its NIC wrote it into this rank's grant word, ahead
+        // of the peer's earlier data this rank has already received). Without it: the ordinary path, never an error.
+        std::uint64_t peer_grant = __atomic_load_n(&grant_page_[id], __ATOMIC_ACQUIRE);
+        if (peer_grant < sequence && direct_wait_.count() > 0) {
+            // A peer entering this exchange a few microseconds later grants it then: wait that long, no longer (a
+            // later peer costs at most the bound, and the ordinary path follows).
+            const auto until = std::chrono::steady_clock::now() + direct_wait_;
+            do {
+                cpu_relax();
+                peer_grant = __atomic_load_n(&grant_page_[id], __ATOMIC_ACQUIRE);
+            } while (peer_grant < sequence && std::chrono::steady_clock::now() < until);
+        }
+        if (peer_grant < sequence || out.size() != in.size()) {
+            ++direct_fallback_;
+            do_exchange(out, in, nullptr, nullptr);
+            return;
+        }
+        const std::uint64_t seq = ++sent_;
+        try {
+            const auto offset = static_cast<std::uint64_t>(in.data() - r.rx);
+            bytes_sent_ += out.size();
+            if (injected_skip_ == 0 || seq != injected_skip_)
+                post_write(seq, out.data(), out.size(), r.peer_rx + offset, r.peer_rx_rkey, r.tx_mr->lkey,
+                           static_cast<std::uint32_t>((seq & kImmSequence) | kImmDirect));
+            ++direct_sent_;
+            receive(in);  // the peer's message, on whichever path the peer took
+            // 3. The NIC reads the caller's `out` until this write completes: wait for it before returning.
+            if (reaped_through_.load(std::memory_order_relaxed) < seq && (injected_skip_ == 0 || seq != injected_skip_))
+                (void)wait_for(send_cq_, send_channel_, [this, seq](const ibv_wc& wc) {
+                    reap_wc(wc);
+                    return reaped_through_.load(std::memory_order_relaxed) >= seq;
+                }, "direct send completion");
+        } catch (...) {
+            error = std::current_exception();
+            abort("RDMA direct exchange failed");
         }
         if (error) std::rethrow_exception(error);
     }
@@ -604,6 +782,9 @@ public:
         else
             s += " window off";
         s += " received " + std::to_string(received_.load()) + " queue " + std::to_string(queued_.load());
+        if (direct_active() || direct_sent_.load() != 0 || direct_fallback_.load() != 0)
+            s += " direct sent " + std::to_string(direct_sent_.load()) + " fallback " +
+                 std::to_string(direct_fallback_.load()) + " received " + std::to_string(direct_received_.load());
         return s;
     }
 
@@ -612,6 +793,51 @@ private:
         void* memory = nullptr;
         if (::posix_memalign(&memory, 4096, bytes) != 0) fail("cannot allocate the RDMA slots (memlock?)");
         return memory;
+    }
+    // Zero-copy helpers.
+    static bool direct_from_env() { return envcfg::flag("STRIX_RDMA_DIRECT", true); }
+    // STRIX_RDMA_DIRECT_WAIT_US (default 5, 0 = none): how long exchange_direct waits for a missing grant.
+    // STRIX_RDMA_DIRECT_MIN_BYTES (default 32768): smaller messages keep the ordinary path.
+    static std::size_t direct_min_from_env() {
+        return envcfg::number<std::size_t>("STRIX_RDMA_DIRECT_MIN_BYTES", 32768, 0, std::size_t{1} << 30);
+    }
+    static std::chrono::microseconds direct_wait_from_env() {
+        return std::chrono::microseconds(envcfg::number<long>("STRIX_RDMA_DIRECT_WAIT_US", 5, 0, 1000));
+    }
+    bool direct_active() const noexcept {
+        for (const auto& r : direct_) if (r.active) return true;
+        return false;
+    }
+    // The registered pair holding both spans (out in its TX region, in in its RX region), or -1.
+    int direct_pair(std::span<const std::byte> out, std::span<std::byte> in) const noexcept {
+        for (int i = 0; i < kDirectRegions; ++i) {
+            const auto& r = direct_[static_cast<std::size_t>(i)];
+            if (!r.active) continue;
+            if (out.data() >= r.tx && out.data() + out.size() <= r.tx + r.tx_bytes && in.data() >= r.rx &&
+                in.data() + in.size() <= r.rx + r.rx_bytes)
+                return i;
+        }
+        return -1;
+    }
+    bool in_direct_rx(std::span<std::byte> in) const noexcept {
+        for (const auto& r : direct_)
+            if (r.active && in.data() >= r.rx && in.data() + in.size() <= r.rx + r.rx_bytes) return true;
+        return false;
+    }
+    // The grant: 8 bytes, inline (the WQE carries the value), unsignaled (the next signaled write retires it).
+    void post_grant(const DirectRegion& r, std::uint64_t grant) {
+        ibv_sge sge{static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(&grant)), 8, 0};
+        ibv_send_wr wr{};
+        wr.wr_id = 0;
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode = IBV_WR_RDMA_WRITE;
+        wr.send_flags = IBV_SEND_INLINE;
+        wr.wr.rdma.remote_addr = r.peer_grant_addr;
+        wr.wr.rdma.rkey = r.peer_grant_rkey;
+        ibv_send_wr* bad = nullptr;
+        std::lock_guard<std::mutex> lock(qp_mutex_);
+        if (ibv_post_send(qp_, &wr, &bad) != 0) connection_failed("ibv_post_send (grant) failed");
     }
     // The tail of the registered RX region the receive WQEs point at: either arrival may consume either WQE, and a
     // one-byte acknowledgement landing here must never disturb a message being copied out of the slot in front of it.
@@ -899,7 +1125,7 @@ private:
         std::memcpy(tx_, message.data(), message.size());
         bytes_sent_ += message.size();
         post_write(sequence, tx_, message.size(), peer_rx_base_, peer_rx_rkey_, tx_mr_->lkey,
-                   static_cast<std::uint32_t>((sequence & 0x7fffffffU) | 0x80000000U));
+                   static_cast<std::uint32_t>((sequence & kImmSequence) | kImmBig));
     }
 
     void post_acknowledgement(std::uint32_t acknowledged_sequence) {
@@ -1073,6 +1299,15 @@ private:
 
     void teardown() {
         if (qp_) (void)ibv_destroy_qp(qp_);
+        for (auto& r : direct_) {
+            if (r.tx_mr) (void)ibv_dereg_mr(r.tx_mr);
+            if (r.rx_mr) (void)ibv_dereg_mr(r.rx_mr);
+            r = DirectRegion{};
+        }
+        if (grant_mr_) (void)ibv_dereg_mr(grant_mr_);
+        grant_mr_ = nullptr;
+        std::free(grant_page_);
+        grant_page_ = nullptr;
         if (window_rx_mr_) (void)ibv_dereg_mr(window_rx_mr_);
         if (window_tx_mr_) (void)ibv_dereg_mr(window_tx_mr_);
         if (rx_mr_) (void)ibv_dereg_mr(rx_mr_);
@@ -1144,6 +1379,19 @@ private:
     std::atomic<std::uint64_t> consumed_{0};  // the count handed to callers (receive()/receive_window_message())
     std::atomic<std::uint32_t> queued_{0};    // pending_queue_.size(), mirrored for state()
     std::unique_ptr<Sender> sender_ = std::make_unique<Sender>();
+    // Zero-copy registered regions (register_direct). Touched by the caller of exchange_direct/register_direct
+    // (one thread at a time, as every exchange), the dispatcher (direct_active, in_direct_rx) and teardown.
+    static constexpr int kDirectRegions = 8;
+    static constexpr std::uint32_t kDirectMagic = 0x5a43524dU;  // "MRCZ"
+    std::array<DirectRegion, kDirectRegions> direct_{};
+    std::uint64_t* grant_page_ = nullptr;  // word i: the peer's latest grant for region i (written by the peer's NIC)
+    ibv_mr* grant_mr_ = nullptr;
+    bool direct_enabled_ = direct_from_env();
+    std::chrono::microseconds direct_wait_ = direct_wait_from_env();
+    std::size_t direct_min_bytes_ = direct_min_from_env();
+    std::atomic<std::uint64_t> direct_sent_{0};
+    std::atomic<std::uint64_t> direct_fallback_{0};
+    std::atomic<std::uint64_t> direct_received_{0};
 };
 
 } // namespace
@@ -1251,6 +1499,7 @@ std::unique_ptr<Transport> rdma_connect(const std::string& host, std::uint16_t p
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
+#include <span>
 #include <string>
 
 #include "strix/dist/communicator.hpp"

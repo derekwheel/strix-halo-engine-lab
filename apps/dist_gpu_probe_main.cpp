@@ -308,6 +308,8 @@ int main(int argc, char** argv) try {
             for (std::size_t b : {std::size_t{20480}, std::size_t{163840}, std::size_t{1} << 20U})
                 std::cout << "rank " << rank << " after DMA: " << const_cast<strix::dist::DeviceExchange*>(gpu.device_exchange())->diagnose(b) << std::endl;
     }
+    // The transport counters (RDMA: direct / fallback / received zero-copy messages), one line per rank.
+    if (path == "rdma") std::cout << "{\"label\":\"" << label << "\",\"rank\":" << rank << ",\"transport_state\":\"" << control->state() << "\"}" << std::endl;
     const auto exit_gate = env("STRIX_PROBE_EXIT_GATE", "");
     if (!exit_gate.empty()) {
         { std::ofstream ready(exit_gate + ".ready"); ready << ::getpid() << '\n'; }
