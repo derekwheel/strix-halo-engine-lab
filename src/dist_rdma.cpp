@@ -46,6 +46,7 @@
 #if STRIX_HAVE_RDMA
 
 #include "strix/dist/communicator.hpp"
+#include "strix/dist/gpu_direct.hpp"
 
 #include "strix/dist/transport.hpp"
 #include "strix/env_flags.hpp"
@@ -329,7 +330,10 @@ struct PendingMessage {
     bool direct = false;          // zero-copy: the data is already in the caller's registered receive buffer
 };
 
+class RdmaGpuDirect;
+
 class RdmaTransport final : public Transport {
+    friend class RdmaGpuDirect;  // a GPU-direct exchange shares this transport's device, protection domain and endpoint
     // A zero-copy registered pair (register_direct): this rank's regions, the peer's RX region and grant word.
     struct DirectRegion {
         bool active = false;
@@ -1054,7 +1058,7 @@ private:
             const std::size_t comma = spec.find(',', pos);
             const std::string fault = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
             pos = comma == std::string::npos ? spec.size() + 1 : comma + 1;
-            if (fault.empty()) continue;
+            if (fault.empty() || fault == "gpu-decline") continue;  // gpu-decline: RdmaGpuDirect reads it
             const std::string prefix = "skip-sequence=";
             if (fault.rfind(prefix, 0) != 0) fail("STRIX_RDMA_INJECT: unknown fault \"" + fault + "\"");
             const std::string value = fault.substr(prefix.size());
@@ -1414,6 +1418,528 @@ private:
     std::atomic<std::uint64_t> direct_send_wait_ns_{0};  // time those waits took
 };
 
+// GPU-direct exchanges over RDMA (DeviceExchange): device buffer to device buffer, no host copy of the payload.
+// Per rank, a TX and an RX arena of `depth` slots in device memory, registered with the NIC through dma-buf at the
+// GPU address (the address every SGE uses and the peer is told: a dma-buf MR's address space is its iova). Its own RC
+// queue pair beside the host transport's, connected over that transport with both ranks at the same point, so device
+// and host messages never share sequence numbers. One exchange s (1-based, both ranks in the same order and sizes):
+//   start  (caller's stream): wait until TX slot (s - 1) % depth has been sent (tx_done >= s - depth: the progress
+//          thread writes tx_done as it reaps send completions), device copy of `local` into the slot, an event.
+//   progress thread: once that event is complete (the CPU witness that the slot holds the data: dma-buf
+//          registrations do not track HIP work) and the peer has granted s (its RX slot is free), write a 64-byte
+//          identity header inline into the peer's header ring, then the payload, the sequence as immediate, into the
+//          peer's RX slot. When the peer's write for s has landed, check its header against this rank's own
+//          exchange s (sequence, size, plan, request, tag, layer) and publish rx_flag = s.
+//   finish (caller's stream): wait for rx_flag >= s, device copy of the RX slot into `remote`, an event. When the
+//          progress thread sees that event complete, the slot is free again and it grants the peer s + depth (an
+//          8-byte inline write into the peer's grant word; RC orders it ahead of this rank's later writes).
+// Integrity: RoCE's per-packet ICRC and RC delivery (in order, retransmitted), plus the identity header; no payload
+// CRC. Failure: an error status or a deadline (no progress within the timeout) poisons the exchange: rx_flag and
+// tx_done jump to ~0 so every stream wait ends, the host transport is aborted so the peer's waits end, and failure()
+// names the cause; start() and finish() throw from then on.
+class RdmaGpuDirect final : public DeviceExchange {
+public:
+    struct Header {
+        std::uint64_t magic, sequence, bytes, plan, request;
+        std::uint32_t tag, layer;
+        std::uint64_t pad[2];
+    };
+    static_assert(sizeof(Header) == 64);
+    static constexpr std::uint64_t kHeaderMagic = 0x4447524d44524753ULL;  // "SGRDMRGD"
+    static constexpr std::uint32_t kInfoMagic = 0x44475244U;               // "DRGD"
+    static constexpr std::uint32_t kInfoVersion = 1;
+    static constexpr std::size_t kEvents = 256;     // per-sequence events: the host may run ahead of the device
+    static constexpr std::size_t kGrantOffset = 3840;  // inbox page: headers at [0, depth * 64), the grant word here
+
+    RdmaGpuDirect(RdmaTransport& host, RdmaGpuDirectSetup setup) : host_(host), setup_(setup) {
+        if (setup_.depth < 2 || setup_.depth > 32) throw std::invalid_argument("rdma gpu-direct: depth must be 2..32");
+        if (setup_.slot_bytes == 0) throw std::invalid_argument("rdma gpu-direct: zero slot size");
+        stride_ = (setup_.slot_bytes + 4095) & ~std::size_t{4095};
+        arena_bytes_ = (stride_ * setup_.depth + (std::size_t{2} << 20) - 1) & ~((std::size_t{2} << 20) - 1);
+        // Local preparation can fail on one rank only (no dma-buf export, no registration): both ranks still swap
+        // their readiness, and either both connect or both decline, so neither waits for a peer that gave up.
+        std::string local_failure;
+        try {
+            setup_device();
+            setup_queue_pair();
+        } catch (const std::exception& e) {
+            local_failure = e.what();
+        }
+        try {
+            connect(local_failure);
+        } catch (...) {
+            release();
+            throw;
+        }
+        thread_ = std::thread([this] { run(); });
+    }
+    ~RdmaGpuDirect() override {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+        release();
+    }
+
+    [[nodiscard]] std::size_t capacity() const noexcept override { return setup_.slot_bytes; }
+    [[nodiscard]] std::string name() const override { return "rdma-gpu-direct"; }
+    [[nodiscard]] std::string receipt() const {
+        return "rdma gpu-direct: " + host_.endpoint_.device + ", depth " + std::to_string(setup_.depth) + ", slot " +
+               std::to_string(setup_.slot_bytes) + " bytes, dma-buf arenas " + std::to_string(arena_bytes_ >> 20) +
+               " MiB per direction, qpn " + std::to_string(qp_->qp_num);
+    }
+    [[nodiscard]] std::string failure() const override {
+        std::lock_guard lock(failure_mutex_);
+        return failure_;
+    }
+    [[nodiscard]] DeviceExchangeStats stats() const override {
+        std::lock_guard lock(stats_mutex_);
+        return stats_;
+    }
+
+    void start(hipStream_t stream, const void* local, std::size_t bytes, const ExchangeIdentity& identity) override {
+        throw_if_failed();
+        if (bytes == 0 || bytes > setup_.slot_bytes || local == nullptr)
+            throw std::invalid_argument("rdma gpu-direct: exchange of " + std::to_string(bytes) + " bytes (capacity " +
+                                        std::to_string(setup_.slot_bytes) + ", both directions)");
+        const std::uint64_t s = ++started_;
+        // The event ring: the host may enqueue ahead of the device, but not by more than kEvents exchanges.
+        if (s > kEvents) wait_progress(s - kEvents);
+        auto* slot = tx_dev_ + ((s - 1) % setup_.depth) * stride_;
+        if (s > setup_.depth)
+            check(hipStreamWaitValue64(stream, flags_dev_ + kTxDone, s - setup_.depth, hipStreamWaitValueGte, ~std::uint64_t{0}),
+                  "TX slot reuse wait");
+        check(hipMemcpyAsync(slot, local, bytes, hipMemcpyDeviceToDevice, stream), "producer copy");
+        check(hipEventRecord(producer_[(s - 1) % kEvents], stream), "producer event");
+        Header h{kHeaderMagic, s, bytes, identity.plan, identity.request, identity.tag, identity.layer, {0, 0}};
+        bytes_[(s - 1) % kEvents] = bytes;
+        {
+            std::lock_guard lock(mutex_);
+            jobs_.push_back(Job{s, bytes, h});
+        }
+        cv_.notify_all();
+    }
+    void finish(hipStream_t stream, void* remote) override {
+        throw_if_failed();
+        const std::uint64_t s = ++finished_;
+        if (s > started_) throw std::logic_error("rdma gpu-direct: finish() without start()");
+        check(hipStreamWaitValue64(stream, flags_dev_ + kRxFlag, s, hipStreamWaitValueGte, ~std::uint64_t{0}), "RX wait");
+        if (remote != nullptr)
+            check(hipMemcpyAsync(remote, rx_dev_ + ((s - 1) % setup_.depth) * stride_, bytes_[(s - 1) % kEvents],
+                                 hipMemcpyDeviceToDevice, stream), "consumer copy");
+        check(hipEventRecord(consumer_[(s - 1) % kEvents], stream), "consumer event");
+        {
+            std::lock_guard lock(mutex_);
+            consumers_.push_back(s);
+        }
+        cv_.notify_all();
+    }
+
+private:
+    struct Job {
+        std::uint64_t sequence = 0;
+        std::size_t bytes = 0;
+        Header header{};
+    };
+    struct Info {
+        std::uint32_t magic, version, ok, qpn, psn;
+        std::uint8_t gid[16];
+        std::uint32_t mtu, depth;
+        std::uint64_t stride, slot_bytes, rx_base;
+        std::uint32_t rx_rkey, inbox_rkey;
+        std::uint64_t inbox_base;
+    };
+    static constexpr std::size_t kRxFlag = 0, kTxDone = 8;  // u64 indices in the host-mapped flag page
+
+    static void check(hipError_t e, const char* what) {
+        if (e != hipSuccess) throw std::runtime_error(std::string("rdma gpu-direct: ") + what + ": " + hipGetErrorString(e));
+    }
+    void throw_if_failed() const {
+        if (failed_.load(std::memory_order_acquire)) throw std::runtime_error("rdma gpu-direct: " + failure());
+    }
+
+    // STRIX_RDMA_INJECT=gpu-decline (test fault, one rank): this rank's local GPU-direct setup fails, so the collective
+    // decline (both ranks give up together, the pair keeps the host path) is testable on hardware that supports it.
+    static bool inject_decline() {
+        const char* raw = envcfg::text("STRIX_RDMA_INJECT");
+        return raw != nullptr && std::string(",") .append(raw).append(",").find(",gpu-decline,") != std::string::npos;
+    }
+    void setup_device() {
+        if (inject_decline()) throw std::runtime_error("injected local failure (STRIX_RDMA_INJECT=gpu-decline)");
+        check(hipMalloc(reinterpret_cast<void**>(&tx_dev_), arena_bytes_), "TX arena");
+        check(hipMalloc(reinterpret_cast<void**>(&rx_dev_), arena_bytes_), "RX arena");
+        check(hipMemset(tx_dev_, 0, arena_bytes_), "TX arena");
+        check(hipMemset(rx_dev_, 0, arena_bytes_), "RX arena");
+        const auto reg = [&](std::byte* base, int access, const char* what) {
+            int fd = -1;
+            const hipError_t e = hipMemGetHandleForAddressRange(&fd, base, arena_bytes_, hipMemRangeHandleTypeDmaBufFd, 0);
+            if (e != hipSuccess) throw std::runtime_error(std::string("rdma gpu-direct: dma-buf export of the ") + what +
+                                                          " arena failed: " + hipGetErrorString(e));
+            // iova = the GPU address: the SGEs and the peer use the same address the arena has on the device.
+            ibv_mr* mr = ibv_reg_dmabuf_mr(host_.pd_, 0, arena_bytes_, static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(base)),
+                                           fd, access);
+            const int err = errno;
+            ::close(fd);
+            if (mr == nullptr) throw std::runtime_error(std::string("rdma gpu-direct: ibv_reg_dmabuf_mr over the ") + what +
+                                                        " arena failed: " + std::strerror(err));
+            return mr;
+        };
+        tx_mr_ = reg(tx_dev_, IBV_ACCESS_LOCAL_WRITE, "TX");
+        rx_mr_ = reg(rx_dev_, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "RX");
+        if (::posix_memalign(reinterpret_cast<void**>(&inbox_), 4096, 4096) != 0) throw std::runtime_error("rdma gpu-direct: inbox");
+        std::memset(inbox_, 0, 4096);
+        inbox_mr_ = ibv_reg_mr(host_.pd_, inbox_, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        if (inbox_mr_ == nullptr) throw std::runtime_error("rdma gpu-direct: inbox registration failed");
+        check(hipHostMalloc(reinterpret_cast<void**>(&flags_host_), 4096, hipHostMallocMapped | hipHostMallocCoherent), "flags");
+        check(hipHostGetDevicePointer(reinterpret_cast<void**>(&flags_dev_), flags_host_, 0), "flags");
+        std::memset(flags_host_, 0, 4096);
+        for (std::size_t i = 0; i < kEvents; ++i) {
+            check(hipEventCreateWithFlags(&producer_[i], hipEventDisableTiming), "producer events");
+            check(hipEventCreateWithFlags(&consumer_[i], hipEventDisableTiming), "consumer events");
+        }
+    }
+    void setup_queue_pair() {
+        send_cq_ = ibv_create_cq(host_.context_, 1024, nullptr, nullptr, 0);
+        recv_cq_ = ibv_create_cq(host_.context_, 1024, nullptr, nullptr, 0);
+        if (send_cq_ == nullptr || recv_cq_ == nullptr) throw std::runtime_error("rdma gpu-direct: ibv_create_cq failed");
+        ibv_qp_init_attr init{};
+        init.send_cq = send_cq_;
+        init.recv_cq = recv_cq_;
+        init.cap = ibv_qp_cap{256, kRecvDepth, 1, 1, 128};
+        init.qp_type = IBV_QPT_RC;
+        qp_ = ibv_create_qp(host_.pd_, &init);
+        if (qp_ == nullptr) throw std::runtime_error("rdma gpu-direct: ibv_create_qp failed");
+        if (init.cap.max_inline_data < sizeof(Header)) throw std::runtime_error("rdma gpu-direct: no 64-byte inline writes");
+        ibv_qp_attr attr{};
+        attr.qp_state = IBV_QPS_INIT;
+        attr.port_num = 1;
+        attr.pkey_index = 0;
+        attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+        if (ibv_modify_qp(qp_, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0)
+            throw std::runtime_error("rdma gpu-direct: ibv_modify_qp RESET->INIT failed");
+    }
+    void connect(const std::string& local_failure) {
+        Info mine{};
+        mine.magic = kInfoMagic;
+        mine.version = kInfoVersion;
+        mine.ok = local_failure.empty() ? 1U : 0U;
+        if (!local_failure.empty()) {
+            Info theirs{};
+            host_.exchange(std::as_bytes(std::span(&mine, 1)), std::as_writable_bytes(std::span(&theirs, 1)));
+            throw std::runtime_error("rdma gpu-direct declined on this rank: " + local_failure);
+        }
+        mine.qpn = qp_->qp_num;
+        mine.psn = (qp_->qp_num * 2654435761U) & 0xffffffU;
+        std::memcpy(mine.gid, host_.endpoint_.gid.raw, sizeof(mine.gid));
+        mine.mtu = static_cast<std::uint32_t>(host_.active_mtu_);
+        mine.depth = setup_.depth;
+        mine.stride = stride_;
+        mine.slot_bytes = setup_.slot_bytes;
+        mine.rx_base = static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(rx_dev_));
+        mine.rx_rkey = rx_mr_->rkey;
+        mine.inbox_rkey = inbox_mr_->rkey;
+        mine.inbox_base = static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(inbox_));
+        Info theirs{};
+        host_.exchange(std::as_bytes(std::span(&mine, 1)), std::as_writable_bytes(std::span(&theirs, 1)));
+        if (theirs.magic != kInfoMagic || theirs.version != kInfoVersion)
+            throw std::runtime_error("rdma gpu-direct: the peer did not set up the same GPU-direct exchange");
+        if (theirs.ok != 1U) throw std::runtime_error("rdma gpu-direct declined: the peer could not set it up (see its log)");
+        if (theirs.depth != mine.depth || theirs.slot_bytes != mine.slot_bytes || theirs.stride != mine.stride)
+            throw std::runtime_error("rdma gpu-direct: depth or slot size differ between the ranks (this rank " +
+                                     std::to_string(mine.depth) + " x " + std::to_string(mine.slot_bytes) + ", the peer " +
+                                     std::to_string(theirs.depth) + " x " + std::to_string(theirs.slot_bytes) +
+                                     "; STRIX_RDMA_GPU_DEPTH / STRIX_RDMA_GPU_SLOT_MIB must match)");
+        peer_rx_ = theirs.rx_base;
+        peer_rx_rkey_ = theirs.rx_rkey;
+        peer_inbox_ = theirs.inbox_base;
+        peer_inbox_rkey_ = theirs.inbox_rkey;
+        const int mtu = std::min(static_cast<int>(mine.mtu), static_cast<int>(theirs.mtu));
+        ibv_qp_attr attr{};
+        attr.qp_state = IBV_QPS_RTR;
+        attr.path_mtu = static_cast<ibv_mtu>(mtu);
+        attr.dest_qp_num = theirs.qpn;
+        attr.rq_psn = theirs.psn;
+        attr.max_dest_rd_atomic = 1;
+        attr.min_rnr_timer = 12;
+        std::memcpy(attr.ah_attr.grh.dgid.raw, theirs.gid, sizeof(theirs.gid));
+        attr.ah_attr.grh.sgid_index = static_cast<std::uint8_t>(host_.endpoint_.gid_index);
+        attr.ah_attr.grh.hop_limit = 64;
+        attr.ah_attr.is_global = 1;
+        attr.ah_attr.port_num = 1;
+        if (ibv_modify_qp(qp_, &attr, IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
+                                          IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) != 0)
+            throw std::runtime_error("rdma gpu-direct: ibv_modify_qp INIT->RTR failed");
+        attr = ibv_qp_attr{};
+        attr.qp_state = IBV_QPS_RTS;
+        attr.timeout = RdmaTransport::qp_timeout();
+        attr.retry_cnt = 7;
+        attr.rnr_retry = 7;
+        attr.sq_psn = mine.psn;
+        attr.max_rd_atomic = 1;
+        if (ibv_modify_qp(qp_, &attr, IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
+                                          IBV_QP_MAX_QP_RD_ATOMIC) != 0)
+            throw std::runtime_error("rdma gpu-direct: ibv_modify_qp RTR->RTS failed");
+        for (std::uint32_t i = 0; i < kRecvDepth; ++i) post_receive();
+        // Barrier: both queue pairs in RTS, receives posted, before either rank writes (its first grant included).
+        std::uint64_t token = kInfoMagic, peer_token = 0;
+        host_.exchange(std::as_bytes(std::span(&token, 1)), std::as_writable_bytes(std::span(&peer_token, 1)));
+        if (peer_token != kInfoMagic) throw std::runtime_error("rdma gpu-direct: the peer did not confirm the barrier");
+        post_grant(setup_.depth);  // the RX slots of exchanges 1..depth are free
+    }
+
+    void post_receive() {
+        ibv_recv_wr wr{};
+        wr.wr_id = 1;
+        wr.num_sge = 0;  // WRITE_WITH_IMM: the data lands by address; the receive only carries the completion
+        ibv_recv_wr* bad = nullptr;
+        if (ibv_post_recv(qp_, &wr, &bad) != 0) throw std::runtime_error("rdma gpu-direct: ibv_post_recv failed");
+    }
+    void post_inline(const void* data, std::uint32_t bytes, std::uint64_t remote, std::uint32_t rkey) {
+        ibv_sge sge{static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(data)), bytes, 0};
+        ibv_send_wr wr{};
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode = IBV_WR_RDMA_WRITE;
+        wr.send_flags = IBV_SEND_INLINE;  // unsignaled: the next signaled write retires it
+        wr.wr.rdma.remote_addr = remote;
+        wr.wr.rdma.rkey = rkey;
+        ibv_send_wr* bad = nullptr;
+        if (ibv_post_send(qp_, &wr, &bad) != 0) throw std::runtime_error("rdma gpu-direct: ibv_post_send (inline) failed");
+    }
+    void post_grant(std::uint64_t grant) {
+        post_inline(&grant, 8, peer_inbox_ + kGrantOffset, peer_inbox_rkey_);
+        grant_sent_ = grant;
+    }
+    void post_payload(std::uint64_t s, std::size_t bytes) {
+        const std::size_t offset = ((s - 1) % setup_.depth) * stride_;
+        ibv_sge sge{static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(tx_dev_ + offset)), static_cast<std::uint32_t>(bytes),
+                    tx_mr_->lkey};
+        ibv_send_wr wr{};
+        wr.wr_id = s;
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+        wr.send_flags = IBV_SEND_SIGNALED;
+        wr.imm_data = static_cast<std::uint32_t>(s & 0xffffffffU);
+        wr.wr.rdma.remote_addr = peer_rx_ + offset;
+        wr.wr.rdma.rkey = peer_rx_rkey_;
+        ibv_send_wr* bad = nullptr;
+        if (ibv_post_send(qp_, &wr, &bad) != 0) throw std::runtime_error("rdma gpu-direct: ibv_post_send (payload) failed");
+    }
+
+    void wait_progress(std::uint64_t through) {
+        std::unique_lock lock(mutex_);
+        const auto deadline = std::chrono::steady_clock::now() + setup_.timeout;
+        while (published_.load(std::memory_order_acquire) < through && !failed_.load(std::memory_order_acquire))
+            if (cv_.wait_until(lock, deadline) == std::cv_status::timeout) break;
+        if (published_.load(std::memory_order_acquire) < through && !failed_.load(std::memory_order_acquire))
+            throw std::runtime_error("rdma gpu-direct: the host ran " + std::to_string(kEvents) + " exchanges ahead of the device");
+        lock.unlock();
+        throw_if_failed();
+    }
+
+    void fail(const std::string& why) noexcept {
+        bool first = false;
+        {
+            std::lock_guard lock(failure_mutex_);
+            if (failure_.empty()) { failure_ = why; first = true; }
+        }
+        failed_.store(true, std::memory_order_release);
+        if (flags_host_ != nullptr) {
+            __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
+            __atomic_store_n(&flags_host_[kTxDone], ~std::uint64_t{0}, __ATOMIC_RELEASE);
+        }
+        if (first) {
+            std::fprintf(stderr, "rdma gpu-direct: %s\n", why.c_str());
+            try { host_.abort("rdma gpu-direct: " + why); } catch (...) {}
+        }
+        cv_.notify_all();
+    }
+
+    // The progress thread: one exchange at a time in sequence order, with receive and send completions, consumer
+    // events and grants serviced on every pass. Spins while anything is outstanding, sleeps when idle.
+    void run() {
+        Job cur{};
+        bool have = false, posted = false;
+        auto since = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point popped{}, submitted{};
+        try {
+            for (;;) {
+                bool did = false;
+                ibv_wc wcs[16];
+                // Arrivals: the peer's payload writes, in order (RC); each consumed one receive.
+                int n = ibv_poll_cq(recv_cq_, 16, wcs);
+                if (n < 0) throw std::runtime_error("ibv_poll_cq (receive) failed");
+                for (int i = 0; i < n; ++i) {
+                    if (wcs[i].status != IBV_WC_SUCCESS) throw std::runtime_error(std::string("receive completion: ") + ibv_wc_status_str(wcs[i].status));
+                    post_receive();
+                    const std::uint64_t expected = arrived_ + 1;
+                    if (wcs[i].imm_data != static_cast<std::uint32_t>(expected & 0xffffffffU))
+                        throw std::runtime_error("sequence mismatch: this rank expects the peer's exchange " + std::to_string(expected) +
+                                                 ", the completion carries " + std::to_string(wcs[i].imm_data));
+                    arrived_ = expected;
+                    did = true;
+                }
+                // Send completions: TX slots free again.
+                n = ibv_poll_cq(send_cq_, 16, wcs);
+                if (n < 0) throw std::runtime_error("ibv_poll_cq (send) failed");
+                for (int i = 0; i < n; ++i) {
+                    if (wcs[i].status != IBV_WC_SUCCESS) throw std::runtime_error(std::string("send completion: ") + ibv_wc_status_str(wcs[i].status));
+                    if (wcs[i].wr_id > tx_done_) {
+                        tx_done_ = wcs[i].wr_id;
+                        __atomic_store_n(&flags_host_[kTxDone], tx_done_, __ATOMIC_RELEASE);
+                    }
+                    did = true;
+                }
+                // Consumer copies done: their RX slots are free; grant the peer the slots' next use.
+                {
+                    std::unique_lock lock(mutex_);
+                    while (!consumers_.empty()) {
+                        const std::uint64_t c = consumers_.front();
+                        lock.unlock();
+                        const hipError_t q = hipEventQuery(consumer_[(c - 1) % kEvents]);
+                        lock.lock();
+                        if (q == hipErrorNotReady) break;
+                        if (q != hipSuccess) throw std::runtime_error(std::string("consumer event: ") + hipGetErrorString(q));
+                        consumers_.pop_front();
+                        if (c + setup_.depth > grant_sent_) post_grant(c + setup_.depth);
+                        did = true;
+                    }
+                    if (!have && !jobs_.empty()) {
+                        cur = jobs_.front();
+                        jobs_.pop_front();
+                        have = true;
+                        posted = false;
+                        popped = since = std::chrono::steady_clock::now();
+                    }
+                }
+                if (have) {
+                    const std::uint64_t s = cur.sequence;
+                    if (!posted) {
+                        const std::uint64_t peer_grant = __atomic_load_n(reinterpret_cast<std::uint64_t*>(inbox_ + kGrantOffset), __ATOMIC_ACQUIRE);
+                        if (peer_grant >= s) {
+                            const hipError_t q = hipEventQuery(producer_[(s - 1) % kEvents]);
+                            if (q == hipSuccess) {
+                                post_inline(&cur.header, sizeof(Header), peer_inbox_ + ((s - 1) % setup_.depth) * sizeof(Header), peer_inbox_rkey_);
+                                post_payload(s, cur.bytes);
+                                posted = true;
+                                submitted = since = std::chrono::steady_clock::now();
+                                did = true;
+                            } else if (q != hipErrorNotReady) {
+                                throw std::runtime_error(std::string("producer event: ") + hipGetErrorString(q));
+                            }
+                        }
+                    }
+                    if (posted && arrived_ >= s) {
+                        Header peer{};
+                        std::memcpy(&peer, inbox_ + ((s - 1) % setup_.depth) * sizeof(Header), sizeof(Header));
+                        if (peer.magic != kHeaderMagic || peer.sequence != s || peer.bytes != cur.bytes || peer.plan != cur.header.plan ||
+                            peer.request != cur.header.request || peer.tag != cur.header.tag || peer.layer != cur.header.layer)
+                            throw std::runtime_error("the peer's exchange " + std::to_string(s) + " differs (peer: sequence " +
+                                                     std::to_string(peer.sequence) + ", " + std::to_string(peer.bytes) + " bytes, tag " +
+                                                     std::to_string(peer.tag) + ", layer " + std::to_string(peer.layer) + "; this rank: " +
+                                                     std::to_string(cur.bytes) + " bytes, tag " + std::to_string(cur.header.tag) +
+                                                     ", layer " + std::to_string(cur.header.layer) + ")");
+                        __atomic_store_n(&flags_host_[kRxFlag], s, __ATOMIC_RELEASE);
+                        const auto now = std::chrono::steady_clock::now();
+                        {
+                            std::lock_guard lock(stats_mutex_);
+                            ++stats_.exchanges;
+                            stats_.bytes += cur.bytes;
+                            stats_.bytes_tx += cur.bytes;
+                            stats_.bytes_rx += cur.bytes;
+                            stats_.producer_wait += std::chrono::duration<double>(submitted - popped).count();
+                            stats_.rx_wait += std::chrono::duration<double>(now - submitted).count();
+                        }
+                        published_.store(s, std::memory_order_release);
+                        cv_.notify_all();
+                        have = false;
+                        did = true;
+                    }
+                    // A peer that dies closes the host transport's control descriptor: notice it within ~1 ms,
+                    // as the host transport's own waits do, instead of at the deadline.
+                    if (!did && ++idle_passes_ % 4096U == 0U) host_.check_control(0);
+                    if (!did && std::chrono::steady_clock::now() - since > setup_.timeout)
+                        throw std::runtime_error("no progress on exchange " + std::to_string(s) + " within " +
+                                                 std::to_string(setup_.timeout.count()) + " ms (" +
+                                                 (posted ? "waiting for the peer's data" : "waiting for the producer copy or the peer's grant") + ")");
+                }
+                if (did) continue;
+                std::unique_lock lock(mutex_);
+                if (stop_) break;
+                const bool outstanding = have || !consumers_.empty() || tx_done_ < started_.load() || arrived_ < finished_.load();
+                if (outstanding) {
+                    lock.unlock();
+                    RdmaTransport::cpu_relax();
+                } else {
+                    cv_.wait_for(lock, std::chrono::milliseconds(1));
+                }
+            }
+        } catch (const std::exception& e) {
+            fail(e.what());
+        }
+    }
+
+    void release() noexcept {
+        if (qp_) (void)ibv_destroy_qp(qp_);
+        if (send_cq_) (void)ibv_destroy_cq(send_cq_);
+        if (recv_cq_) (void)ibv_destroy_cq(recv_cq_);
+        if (tx_mr_) (void)ibv_dereg_mr(tx_mr_);
+        if (rx_mr_) (void)ibv_dereg_mr(rx_mr_);
+        if (inbox_mr_) (void)ibv_dereg_mr(inbox_mr_);
+        qp_ = nullptr; send_cq_ = recv_cq_ = nullptr; tx_mr_ = rx_mr_ = inbox_mr_ = nullptr;
+        std::free(inbox_);
+        inbox_ = nullptr;
+        for (auto& e : producer_) if (e) (void)hipEventDestroy(e);
+        for (auto& e : consumer_) if (e) (void)hipEventDestroy(e);
+        producer_.fill(nullptr);
+        consumer_.fill(nullptr);
+        if (flags_host_) (void)hipHostFree(flags_host_);
+        flags_host_ = nullptr;
+        if (tx_dev_) (void)hipFree(tx_dev_);
+        if (rx_dev_) (void)hipFree(rx_dev_);
+        tx_dev_ = rx_dev_ = nullptr;
+    }
+
+    static constexpr std::uint32_t kRecvDepth = 128;
+    RdmaTransport& host_;
+    RdmaGpuDirectSetup setup_;
+    std::size_t stride_ = 0, arena_bytes_ = 0;
+    std::byte* tx_dev_ = nullptr;
+    std::byte* rx_dev_ = nullptr;
+    ibv_mr* tx_mr_ = nullptr;
+    ibv_mr* rx_mr_ = nullptr;
+    std::byte* inbox_ = nullptr;   // the peer's headers [0, depth * 64) and its grant word at kGrantOffset
+    ibv_mr* inbox_mr_ = nullptr;
+    std::uint64_t* flags_host_ = nullptr;  // [kRxFlag] rx_flag, [kTxDone] tx_done: host-mapped, the streams wait on them
+    std::uint64_t* flags_dev_ = nullptr;
+    std::array<hipEvent_t, kEvents> producer_{}, consumer_{};
+    std::array<std::size_t, kEvents> bytes_{};
+    ibv_cq* send_cq_ = nullptr;
+    ibv_cq* recv_cq_ = nullptr;
+    ibv_qp* qp_ = nullptr;
+    std::uint64_t peer_rx_ = 0, peer_inbox_ = 0;
+    std::uint32_t peer_rx_rkey_ = 0, peer_inbox_rkey_ = 0;
+    // Caller side.
+    std::atomic<std::uint64_t> started_{0}, finished_{0};
+    // Progress thread.
+    std::uint64_t arrived_ = 0, tx_done_ = 0, grant_sent_ = 0, idle_passes_ = 0;
+    std::atomic<std::uint64_t> published_{0};
+    std::thread thread_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<Job> jobs_;
+    std::deque<std::uint64_t> consumers_;
+    bool stop_ = false;
+    std::atomic<bool> failed_{false};
+    mutable std::mutex failure_mutex_;
+    std::string failure_;
+    mutable std::mutex stats_mutex_;
+    DeviceExchangeStats stats_{};
+};
+
 } // namespace
 
 // STRIX_RDMA_SLOT_MIB: the registered message window, which must hold the largest single message (default 256 MiB).
@@ -1511,6 +2037,21 @@ std::unique_ptr<Transport> rdma_connect(const std::string& host, std::uint16_t p
     return transport;
 }
 
+std::unique_ptr<DeviceExchange> rdma_gpu_direct(Transport& host, RdmaGpuDirectSetup setup, std::string* receipt) {
+    auto* rdma = dynamic_cast<RdmaTransport*>(&host);
+    if (rdma == nullptr) throw std::invalid_argument("rdma gpu-direct: the host transport is not RDMA (" + host.name() + ")");
+    auto exchange = std::make_unique<RdmaGpuDirect>(*rdma, setup);
+    if (receipt != nullptr) *receipt = exchange->receipt();
+    return exchange;
+}
+
+RdmaGpuDirectSetup rdma_gpu_direct_setup_from_env() {
+    RdmaGpuDirectSetup setup;
+    setup.depth = envcfg::number<std::uint32_t>("STRIX_RDMA_GPU_DEPTH", setup.depth, 2, 32);
+    setup.slot_bytes = envcfg::number<std::size_t>("STRIX_RDMA_GPU_SLOT_MIB", setup.slot_bytes >> 20U, 1, 1024) << 20U;
+    return setup;
+}
+
 } // namespace strix::dist
 
 #else // STRIX_HAVE_RDMA=0: the spellings parse everywhere; opening fails here (rdma-core headers/library were not found at build time).
@@ -1523,6 +2064,7 @@ std::unique_ptr<Transport> rdma_connect(const std::string& host, std::uint16_t p
 #include <string>
 
 #include "strix/dist/communicator.hpp"
+#include "strix/dist/gpu_direct.hpp"
 #include "strix/dist/transport.hpp"
 
 namespace strix::dist {
@@ -1534,6 +2076,8 @@ namespace {
 } // namespace
 std::unique_ptr<Transport> rdma_listen(std::uint16_t, std::chrono::milliseconds) { unavailable(); }
 std::unique_ptr<Transport> rdma_connect(const std::string&, std::uint16_t, std::chrono::milliseconds) { unavailable(); }
+std::unique_ptr<DeviceExchange> rdma_gpu_direct(Transport&, RdmaGpuDirectSetup, std::string*) { unavailable(); }
+RdmaGpuDirectSetup rdma_gpu_direct_setup_from_env() { return {}; }
 } // namespace strix::dist
 
 #endif

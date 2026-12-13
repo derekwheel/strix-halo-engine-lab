@@ -5,6 +5,7 @@
 #include "strix/dist/transport_spec.hpp"
 #include "strix/dist/communicator.hpp"
 #include "strix/dist/gpu_direct.hpp"
+#include "strix/env_flags.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -29,8 +30,27 @@ inline OpenedTransport open_transport(const std::string& spec, const OpenTranspo
     switch (parsed.kind) {
     case TransportKind::tcp_listen: result.host = tcp_listen(parsed.port, options.usb.timeout); return result;
     case TransportKind::tcp_connect: result.host = tcp_connect(parsed.host, parsed.port, options.usb.timeout); return result;
-    case TransportKind::rdma_listen: result.host = rdma_listen(parsed.port, options.usb.timeout); return result;
-    case TransportKind::rdma_connect: result.host = rdma_connect(parsed.host, parsed.port, options.usb.timeout); return result;
+    case TransportKind::rdma_listen:
+    case TransportKind::rdma_connect: {
+        result.host = parsed.kind == TransportKind::rdma_listen ? rdma_listen(parsed.port, options.usb.timeout)
+                                                                : rdma_connect(parsed.host, parsed.port, options.usb.timeout);
+        // GPU-direct exchanges beside the host transport, for the size router (both ranks, same setting).
+        // STRIX_RDMA_GPU_DIRECT unset: attempted, and a pair that cannot (both ranks decline together) keeps the host
+        // path with a receipt line; =1: required (a decline fails the open); =0: off.
+        const char* want = envcfg::text("STRIX_RDMA_GPU_DIRECT");
+        const bool required = want != nullptr && std::string(want) == "1";
+        if (want == nullptr || *want == '\0' || required) {
+            std::string direct_receipt;
+            try {
+                result.direct = rdma_gpu_direct(*result.host, rdma_gpu_direct_setup_from_env(), &direct_receipt);
+                result.receipt = direct_receipt;
+            } catch (const std::exception& e) {
+                if (required || std::string(e.what()).find("declined") == std::string::npos) throw;
+                result.receipt = std::string("rdma gpu-direct unavailable (") + e.what() + "): host path only";
+            }
+        }
+        return result;
+    }
     case TransportKind::usb4_host: result.host = usb4_host(parsed.devices); return result;
     case TransportKind::usb4_auto:
     case TransportKind::usb4_gpu: break;

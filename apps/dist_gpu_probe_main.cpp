@@ -109,13 +109,16 @@ int main(int argc, char** argv) try {
     setup.depth = strix::env_number<std::uint32_t>("STRIX_PROBE_DEPTH", 4U);
     setup.max_streams = strix::env_number<std::uint32_t>("STRIX_PROBE_GPU_LINKS", 8U);
     std::string receipt;
-    if (path == "rdma") {
+    if (path == "rdma" || path == "rdma-gpu") {
         // The host path (D2H, wire, H2D, checks) over RDMA: the same measurement as the USB4 host arm, no GPU-direct arm.
         const auto rv = env("STRIX_PROBE_RENDEZVOUS", "");
         const auto c = rv.rfind(':');
         if (c == std::string::npos) throw std::invalid_argument("STRIX_PROBE_RENDEZVOUS=HOST:PORT (rank 0's RDMA address)");
         const auto port = static_cast<std::uint16_t>(std::stoul(rv.substr(c + 1)));
         control = rank == 0U ? strix::dist::rdma_listen(port, options.timeout) : strix::dist::rdma_connect(rv.substr(0, c), port, options.timeout);
+        // The GPU-direct arm over RDMA as well (STRIX_PROBE_RDMA_GPU=0: the host arm only); both ranks the same.
+        if (path == "rdma-gpu" || strix::env_flag_default_on("STRIX_PROBE_RDMA_GPU"))
+            direct = strix::dist::rdma_gpu_direct(*control, strix::dist::rdma_gpu_direct_setup_from_env(), &receipt);
     } else if (path == "gpu4") {
         const auto rv = env("STRIX_PROBE_RENDEZVOUS", "");
         const auto c = rv.rfind(':');
@@ -287,7 +290,7 @@ int main(int argc, char** argv) try {
     };
     using Borrowed = strix::xport::BorrowedTransport<
         strix::xport::BorrowedAbort::base_default, strix::xport::BorrowedState::base_default>;
-    if (path != "gpu" && path != "gpu4") {
+    if (path != "gpu" && path != "gpu4" && path != "rdma-gpu") {
         strix::dist::Communicator host({rank, 2U, 1U, 1U}, std::make_unique<Borrowed>(*control), largest);
         run(host, path == "rdma" ? "rdma-host" : "host");
     }
@@ -309,7 +312,7 @@ int main(int argc, char** argv) try {
                 std::cout << "rank " << rank << " after DMA: " << const_cast<strix::dist::DeviceExchange*>(gpu.device_exchange())->diagnose(b) << std::endl;
     }
     // The transport counters (RDMA: direct / fallback / received zero-copy messages), one line per rank.
-    if (path == "rdma") std::cout << "{\"label\":\"" << label << "\",\"rank\":" << rank << ",\"transport_state\":\"" << control->state() << "\"}" << std::endl;
+    if (path == "rdma" || path == "rdma-gpu") std::cout << "{\"label\":\"" << label << "\",\"rank\":" << rank << ",\"transport_state\":\"" << control->state() << "\"}" << std::endl;
     const auto exit_gate = env("STRIX_PROBE_EXIT_GATE", "");
     if (!exit_gate.empty()) {
         { std::ofstream ready(exit_gate + ".ready"); ready << ::getpid() << '\n'; }

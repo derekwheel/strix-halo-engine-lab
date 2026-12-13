@@ -2031,6 +2031,9 @@ Removal candidates, not proven dead.
 | `STRIX_RDMA_DIRECT_MIN_BYTES` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_DIRECT_WAIT_US` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_GID_INDEX` | number | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_GPU_DEPTH` | number | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_GPU_DIRECT` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_GPU_SLOT_MIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_INJECT` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_INLINE_BYTES` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_QP_TIMEOUT` | number | site | unclassified | `docs/engine/transport/communicator.md` |
