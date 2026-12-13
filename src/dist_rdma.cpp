@@ -340,8 +340,7 @@ public:
             window_rx_ = allocate(static_cast<std::size_t>(window_slots_) * window_slot_bytes_);
         }
         open_queue_pair();
-        connect_with_peer();  // QP info over the control descriptor, RTR/RTS, barrier
-        post_receives();
+        connect_with_peer();  // QP info over the control descriptor, RTR/RTS, receive tokens posted, barrier
     }
     ~RdmaTransport() override {
         sender_.reset();
@@ -771,6 +770,13 @@ private:
                            IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
                                IBV_QP_MAX_QP_RD_ATOMIC) != 0)
             fail("ibv_modify_qp RTR->RTS failed");
+
+        // Post the receive tokens before the ready barrier: with the barrier first, the peer's first write
+        // could land while this rank's receive queue was still empty — one RNR NAK retry per open (observed
+        // in the T7 parity runs: responder out_of_buffer +1, requester rnr_nak_retry_err +1, steady state
+        // flat). The tokens carry no data, and the barrier still guarantees both queue pairs are in RTS
+        // before either rank writes.
+        post_receives();
 
         write_all("rdma1", 5);
         char barrier[5] = {};
