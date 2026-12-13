@@ -172,6 +172,8 @@ way as the other backends.
 | `STRIX_RDMA_GPU_DIRECT` | unset | GPU-direct beside the host transport (see above). Unset: attempted, both ranks decline together if either cannot (host path only, with a receipt line); `1`: required (a decline fails the open); `0`: off. |
 | `STRIX_RDMA_GPU_DEPTH` | 4 | GPU-direct slots per direction (2..32). Must match on both ranks; the setup checks it. |
 | `STRIX_RDMA_GPU_SLOT_MIB` | 8 | One GPU-direct slot in MiB (1..1024), the device exchange's capacity; the communicator chunks larger messages. Must match on both ranks. |
+| `STRIX_RDMA_GPU_TX_DIRECT` | 1 | GPU-direct sends a message of at least `STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES` straight from the caller's buffer (its allocation registered once through dma-buf, keyed by the HIP buffer id), without the TX-slot copy; `finish` then also waits for the send to complete before later work may reuse the buffer. 0: always the TX slot. |
+| `STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES` | 131072 | Smaller messages keep the TX-slot copy (cheaper than the lookup and the send-completion wait). |
 | `STRIX_RDMA_INLINE_BYTES` | 256 | Largest payload posted inline in the work request, which saves the NIC a DMA read (0..1024; 0 never inlines; the driver may grant less). |
 | `STRIX_RDMA_QP_TIMEOUT` | 14 | Queue pair ACK timeout exponent: 4.096 us x 2^n per attempt (0..31). |
 | `STRIX_RDMA_DEV` | unset | Use this RDMA device instead of the one found by address. |

@@ -1474,6 +1474,10 @@ public:
         thread_ = std::thread([this] { run(); });
     }
     ~RdmaGpuDirect() override {
+        if (tx_direct_count_ != 0 || tx_copy_count_ != 0)
+            std::fprintf(stderr, "rdma gpu-direct: sends from the caller's buffer %llu, through the TX slot %llu (%zu registered regions)\n",
+                         static_cast<unsigned long long>(tx_direct_count_), static_cast<unsigned long long>(tx_copy_count_),
+                         tx_regions_.size());
         {
             std::lock_guard lock(mutex_);
             stop_ = true;
@@ -1507,17 +1511,31 @@ public:
         const std::uint64_t s = ++started_;
         // The event ring: the host may enqueue ahead of the device, but not by more than kEvents exchanges.
         if (s > kEvents) wait_progress(s - kEvents);
-        auto* slot = tx_dev_ + ((s - 1) % setup_.depth) * stride_;
-        if (s > setup_.depth)
-            check(hipStreamWaitValue64(stream, flags_dev_ + kTxDone, s - setup_.depth, hipStreamWaitValueGte, ~std::uint64_t{0}),
-                  "TX slot reuse wait");
-        check(hipMemcpyAsync(slot, local, bytes, hipMemcpyDeviceToDevice, stream), "producer copy");
+        Job job{s, bytes, Header{kHeaderMagic, s, bytes, identity.plan, identity.request, identity.tag, identity.layer, {0, 0}}};
+        // Send straight from the caller's buffer when its allocation is registered (or registrable): no TX-slot copy.
+        // The NIC reads it once the producer event says it is complete; finish() keeps the stream from reusing it
+        // until the send completed. Otherwise the copy into TX slot (s - 1) % depth, as before.
+        // Below STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES the slot copy is cheaper than the buffer lookup and the wait for the
+        // send completion that a send from the caller's buffer costs (measured: 64 B / 20 KB +4% when sent directly).
+        if (const TxRegion* region = tx_direct_ && bytes >= tx_direct_min_ ? tx_region(local, bytes) : nullptr) {
+            job.tx_addr = static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(local));
+            job.tx_lkey = region->mr->lkey;
+            tx_from_caller_[(s - 1) % kEvents] = 1;
+            ++tx_direct_count_;
+        } else {
+            auto* slot = tx_dev_ + ((s - 1) % setup_.depth) * stride_;
+            if (s > setup_.depth)
+                check(hipStreamWaitValue64(stream, flags_dev_ + kTxDone, s - setup_.depth, hipStreamWaitValueGte, ~std::uint64_t{0}),
+                      "TX slot reuse wait");
+            check(hipMemcpyAsync(slot, local, bytes, hipMemcpyDeviceToDevice, stream), "producer copy");
+            tx_from_caller_[(s - 1) % kEvents] = 0;
+            ++tx_copy_count_;
+        }
         check(hipEventRecord(producer_[(s - 1) % kEvents], stream), "producer event");
-        Header h{kHeaderMagic, s, bytes, identity.plan, identity.request, identity.tag, identity.layer, {0, 0}};
         bytes_[(s - 1) % kEvents] = bytes;
         {
             std::lock_guard lock(mutex_);
-            jobs_.push_back(Job{s, bytes, h});
+            jobs_.push_back(job);
         }
         cv_.notify_all();
     }
@@ -1530,6 +1548,9 @@ public:
             check(hipMemcpyAsync(remote, rx_dev_ + ((s - 1) % setup_.depth) * stride_, bytes_[(s - 1) % kEvents],
                                  hipMemcpyDeviceToDevice, stream), "consumer copy");
         check(hipEventRecord(consumer_[(s - 1) % kEvents], stream), "consumer event");
+        // Sent from the caller's buffer: later work on this stream may overwrite it only once the NIC has read it.
+        if (tx_from_caller_[(s - 1) % kEvents] != 0)
+            check(hipStreamWaitValue64(stream, flags_dev_ + kTxDone, s, hipStreamWaitValueGte, ~std::uint64_t{0}), "caller buffer reuse wait");
         {
             std::lock_guard lock(mutex_);
             consumers_.push_back(s);
@@ -1542,7 +1563,42 @@ private:
         std::uint64_t sequence = 0;
         std::size_t bytes = 0;
         Header header{};
+        std::uint64_t tx_addr = 0;  // nonzero: send from this caller address (registered region), else from the TX slot
+        std::uint32_t tx_lkey = 0;
     };
+    // A caller allocation registered for direct sends, keyed by its range and HIP buffer id (a freed and reallocated
+    // range gets a new id, so a stale registration is never used). Caller thread only.
+    struct TxRegion {
+        std::uintptr_t base = 0;
+        std::size_t size = 0;
+        unsigned long long id = 0;
+        ibv_mr* mr = nullptr;
+        bool failed = false;  // not exportable or not registrable: the copy path, without retrying
+    };
+    const TxRegion* tx_region(const void* local, std::size_t bytes) {
+        hipDeviceptr_t base = nullptr;
+        std::size_t size = 0;
+        unsigned long long id = 0;
+        auto* ptr = const_cast<void*>(local);
+        if (hipMemGetAddressRange(&base, &size, ptr) != hipSuccess || base == nullptr) return nullptr;
+        if (hipPointerGetAttribute(&id, HIP_POINTER_ATTRIBUTE_BUFFER_ID, ptr) != hipSuccess) return nullptr;
+        const auto b = reinterpret_cast<std::uintptr_t>(base);
+        if (reinterpret_cast<std::uintptr_t>(local) + bytes > b + size) return nullptr;
+        TxRegion* found = nullptr;
+        for (auto& r : tx_regions_)
+            if (r.base == b && r.size == size) { found = &r; break; }
+        if (found != nullptr && found->id == id) return found->failed ? nullptr : found;
+        if (found == nullptr) found = &tx_regions_.emplace_back();
+        if (found->mr != nullptr) (void)ibv_dereg_mr(found->mr);  // the range was reallocated: its earlier sends are done
+        *found = TxRegion{b, size, id, nullptr, true};
+        int fd = -1;
+        if (hipMemGetHandleForAddressRange(&fd, base, size, hipMemRangeHandleTypeDmaBufFd, 0) != hipSuccess) return nullptr;
+        found->mr = ibv_reg_dmabuf_mr(host_.pd_, 0, size, static_cast<std::uint64_t>(b), fd, IBV_ACCESS_LOCAL_WRITE);
+        ::close(fd);
+        if (found->mr == nullptr) return nullptr;
+        found->failed = false;
+        return found;
+    }
     struct Info {
         std::uint32_t magic, version, ok, qpn, psn;
         std::uint8_t gid[16];
@@ -1712,10 +1768,10 @@ private:
         post_inline(&grant, 8, peer_inbox_ + kGrantOffset, peer_inbox_rkey_);
         grant_sent_ = grant;
     }
-    void post_payload(std::uint64_t s, std::size_t bytes) {
+    void post_payload(std::uint64_t s, std::size_t bytes, std::uint64_t tx_addr, std::uint32_t tx_lkey) {
         const std::size_t offset = ((s - 1) % setup_.depth) * stride_;
-        ibv_sge sge{static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(tx_dev_ + offset)), static_cast<std::uint32_t>(bytes),
-                    tx_mr_->lkey};
+        ibv_sge sge{tx_addr != 0 ? tx_addr : static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(tx_dev_ + offset)),
+                    static_cast<std::uint32_t>(bytes), tx_addr != 0 ? tx_lkey : tx_mr_->lkey};
         ibv_send_wr wr{};
         wr.wr_id = s;
         wr.sg_list = &sge;
@@ -1823,7 +1879,7 @@ private:
                             const hipError_t q = hipEventQuery(producer_[(s - 1) % kEvents]);
                             if (q == hipSuccess) {
                                 post_inline(&cur.header, sizeof(Header), peer_inbox_ + ((s - 1) % setup_.depth) * sizeof(Header), peer_inbox_rkey_);
-                                post_payload(s, cur.bytes);
+                                post_payload(s, cur.bytes, cur.tx_addr, cur.tx_lkey);
                                 posted = true;
                                 submitted = since = std::chrono::steady_clock::now();
                                 did = true;
@@ -1884,6 +1940,8 @@ private:
 
     void release() noexcept {
         if (qp_) (void)ibv_destroy_qp(qp_);
+        for (auto& r : tx_regions_) if (r.mr) (void)ibv_dereg_mr(r.mr);
+        tx_regions_.clear();
         if (send_cq_) (void)ibv_destroy_cq(send_cq_);
         if (recv_cq_) (void)ibv_destroy_cq(recv_cq_);
         if (tx_mr_) (void)ibv_dereg_mr(tx_mr_);
@@ -1917,6 +1975,11 @@ private:
     std::uint64_t* flags_dev_ = nullptr;
     std::array<hipEvent_t, kEvents> producer_{}, consumer_{};
     std::array<std::size_t, kEvents> bytes_{};
+    std::array<unsigned char, kEvents> tx_from_caller_{};  // per sequence: sent from the caller's buffer (finish waits tx_done)
+    std::vector<TxRegion> tx_regions_;
+    bool tx_direct_ = envcfg::flag("STRIX_RDMA_GPU_TX_DIRECT", true);
+    std::size_t tx_direct_min_ = envcfg::number<std::size_t>("STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES", 131072, 0, std::size_t{1} << 30);
+    std::uint64_t tx_direct_count_ = 0, tx_copy_count_ = 0;  // caller thread
     ibv_cq* send_cq_ = nullptr;
     ibv_cq* recv_cq_ = nullptr;
     ibv_qp* qp_ = nullptr;
