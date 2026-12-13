@@ -21,6 +21,10 @@
 // WQE can never be consumed before the copy is done, while a WQE missing at the moment the peer's write lands would
 // cost a millisecond-scale RNR retry (min_rnr_timer).
 //
+// The control-descriptor handshake (RdmaInfo) is version 2: alongside the queue pair's parameters it carries the
+// message-window configuration (a per direction bank of registered slots, STRIX_RDMA_WINDOW_SLOTS x
+// STRIX_RDMA_WINDOW_MIB; 0 slots disables it). Both ranks must agree on it; a mismatch fails at open by name.
+//
 // The queue pair is set up the standard way: RESET -> INIT -> RTR -> RTS, the smaller of
 // the two ports' active MTUs, GRH traffic class 0, retry_cnt 7, rnr_retry 7 (infinite: the wait loops above carry
 // their own deadline), ACK timeout STRIX_RDMA_QP_TIMEOUT (default 14).
@@ -193,7 +197,7 @@ RdmaEndpoint find_endpoint(const std::string& control_local_ip) {
 constexpr std::uint64_t imm_wr_id = 1;  // the pre-posted receive the message's immediate consumes
 constexpr std::uint64_t ack_wr_id = 2;  // the pre-posted receive the peer's acknowledgement consumes
 constexpr std::uint32_t info_magic = 0x314d4452;  // "RDM1"
-constexpr std::uint32_t info_version = 1;
+constexpr std::uint32_t info_version = 2;  // version 2 adds the message-window fields to RdmaInfo
 constexpr std::uint32_t recv_sge_bytes = 64;      // a small SGE keeps a posted receive to one ring slot
 constexpr std::uint32_t send_depth = 64;
 constexpr std::uint32_t recv_depth = 64;
@@ -211,8 +215,12 @@ struct RdmaInfo {
     std::uint64_t slot_bytes;
     std::uint64_t rx_base;  // the peer's receive slot: where this rank's writes land
     std::uint32_t rx_rkey;  // the peer's receive-slot key
+    std::uint64_t window_base;       // the peer's window base; 0 when the window is disabled
+    std::uint32_t window_rkey;       // the peer's window key
+    std::uint64_t window_slot_bytes; // one window slot; 0 when the window is disabled
+    std::uint32_t window_slots;      // window slot count; 0 = disabled
 };
-static_assert(sizeof(RdmaInfo) == 64);
+static_assert(sizeof(RdmaInfo) == 96);
 
 // One job at a time, one thread: the exchange's send half (the receive half runs on the calling thread, as in
 // TcpTransport). The job publishes its exception for exchange() to rethrow after the wait.
@@ -286,8 +294,18 @@ private:
 
 class RdmaTransport final : public Transport {
 public:
-    RdmaTransport(int control_fd, std::chrono::milliseconds timeout, RdmaEndpoint endpoint, std::size_t slot_bytes)
-        : control_fd_(control_fd), timeout_(timeout), endpoint_(std::move(endpoint)), slot_bytes_(slot_bytes) {
+    RdmaTransport(int control_fd, std::chrono::milliseconds timeout, RdmaEndpoint endpoint, std::size_t slot_bytes,
+                  std::uint32_t window_slots, std::uint64_t window_slot_bytes)
+        : control_fd_(control_fd),
+          timeout_(timeout),
+          endpoint_(std::move(endpoint)),
+          slot_bytes_(slot_bytes),
+          window_slots_(window_slots),
+          window_slot_bytes_(window_slot_bytes) {
+        if (window_slots_ != 0 && window_slot_bytes_ > slot_bytes_)
+            fail("the RDMA window slot (" + std::to_string(window_slot_bytes_) +
+                 " bytes) exceeds the RDMA slot (" + std::to_string(slot_bytes_) +
+                 "): lower STRIX_RDMA_WINDOW_MIB or raise STRIX_RDMA_SLOT_MIB");
         tx_ = allocate(slot_bytes);
         rx_ = allocate(slot_bytes + recv_sge_bytes);  // the message slot plus the scratch tail the receive WQEs use
         open_queue_pair();
@@ -502,13 +520,33 @@ private:
         mine.slot_bytes = slot_bytes_;
         mine.rx_base = reinterpret_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(rx_));
         mine.rx_rkey = rx_mr_->rkey;
+        mine.window_base = 0;
+        mine.window_rkey = 0;
+        mine.window_slot_bytes = window_slot_bytes_;
+        mine.window_slots = window_slots_;
         RdmaInfo theirs{};
         write_all(&mine, sizeof(mine));
         read_all(&theirs, sizeof(theirs));
-        if (theirs.magic != info_magic || theirs.version != info_version) fail("the peer is not an RDMA rank");
+        if (theirs.magic != info_magic) fail("the peer is not an RDMA rank");
+        if (theirs.version != info_version)
+            fail("RDMA protocol version mismatch: this rank " + std::to_string(info_version) + ", the peer " +
+                 std::to_string(theirs.version));
         if (theirs.slot_bytes != slot_bytes_)
             fail("RDMA slot mismatch: this rank " + std::to_string(slot_bytes_) + " bytes, the peer " +
                  std::to_string(theirs.slot_bytes));
+        if ((theirs.window_slots != 0) != (window_slots_ != 0))
+            fail("RDMA window mismatch: the window is enabled on one rank only (this rank " +
+                 std::to_string(window_slots_) + " slots, the peer " + std::to_string(theirs.window_slots) +
+                 "; STRIX_RDMA_WINDOW_MIB must be the same on both ranks)");
+        if (window_slots_ != 0) {
+            if (theirs.window_slots != window_slots_)
+                fail("RDMA window slot-count mismatch: this rank " + std::to_string(window_slots_) + ", the peer " +
+                     std::to_string(theirs.window_slots) + "; STRIX_RDMA_WINDOW_SLOTS must match on both ranks");
+            if (theirs.window_slot_bytes != window_slot_bytes_)
+                fail("RDMA window slot-size mismatch: this rank " + std::to_string(window_slot_bytes_) + ", the peer " +
+                     std::to_string(theirs.window_slot_bytes) +
+                     "; STRIX_RDMA_WINDOW_MIB must match on both ranks");
+        }
         peer_rx_base_ = theirs.rx_base;
         peer_rx_rkey_ = theirs.rx_rkey;
         const int mtu = std::min(active_mtu_, static_cast<int>(theirs.active_mtu));
@@ -819,6 +857,8 @@ private:
     std::uint32_t inline_limit_ = 0;
     RdmaEndpoint endpoint_;
     std::size_t slot_bytes_;
+    std::uint32_t window_slots_ = 0;       // 0 = the message window is disabled (STRIX_RDMA_WINDOW_MIB=0)
+    std::uint64_t window_slot_bytes_ = 0;  // one window slot in bytes; 0 when disabled
     void* tx_ = nullptr;
     void* rx_ = nullptr;
     ibv_context* context_ = nullptr;
@@ -854,6 +894,20 @@ std::size_t slot_bytes_from_env() {
     return mib * 1024UL * 1024UL;
 }
 
+// The message window: STRIX_RDMA_WINDOW_MIB is one slot's size in MiB (0 disables the window: every message then
+// takes the registered-slot path, exactly as version 1), STRIX_RDMA_WINDOW_SLOTS the slot count. Env can differ
+// per rank, so the handshake checks the configuration and a mismatch fails at open by name.
+struct WindowConfig {
+    std::uint32_t slots = 0;       // 0 = disabled
+    std::uint64_t slot_bytes = 0;  // 0 = disabled
+};
+WindowConfig window_from_env() {
+    const auto mib = envcfg::number<std::size_t>("STRIX_RDMA_WINDOW_MIB", 4, 0, 256);
+    const auto slots = envcfg::number<int>("STRIX_RDMA_WINDOW_SLOTS", 4, 2, 16);
+    if (mib == 0) return {};
+    return WindowConfig{static_cast<std::uint32_t>(slots), mib * 1024UL * 1024UL};
+}
+
 std::unique_ptr<Transport> rdma_listen(std::uint16_t port, std::chrono::milliseconds timeout) {
     const int server = ::socket(AF_INET, SOCK_STREAM, 0);
     if (server < 0) fail("socket failed");
@@ -886,7 +940,9 @@ std::unique_ptr<Transport> rdma_listen(std::uint16_t port, std::chrono::millisec
         local_ip = text;
     }
 
-    auto transport = std::make_unique<RdmaTransport>(fd, timeout, find_endpoint(local_ip), slot_bytes_from_env());
+    const WindowConfig window = window_from_env();
+    auto transport = std::make_unique<RdmaTransport>(fd, timeout, find_endpoint(local_ip), slot_bytes_from_env(),
+                                                     window.slots, window.slot_bytes);
     return transport;
 }
 
@@ -920,7 +976,9 @@ std::unique_ptr<Transport> rdma_connect(const std::string& host, std::uint16_t p
         local_ip = text;
     }
 
-    auto transport = std::make_unique<RdmaTransport>(fd, timeout, find_endpoint(local_ip), slot_bytes_from_env());
+    const WindowConfig window = window_from_env();
+    auto transport = std::make_unique<RdmaTransport>(fd, timeout, find_endpoint(local_ip), slot_bytes_from_env(),
+                                                     window.slots, window.slot_bytes);
     return transport;
 }
 
