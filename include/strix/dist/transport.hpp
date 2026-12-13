@@ -53,8 +53,10 @@ public:
     // messages (equal on both ranks, increasing); `grant` lets the peer write this caller's messages up to that
     // number straight into this rank's RX region: the caller promises those receive buffers are free. A message
     // without the peer's grant takes the backend's ordinary path. Same bytes, order and integrity as exchange().
+    // `reuse_ordered`: the caller orders the reuse of `out` after the peer's next message itself, so the backend need
+    // not wait for the write to leave `out` before returning; false (the default) returns only once it has.
     virtual void exchange_direct(std::span<const std::byte> out, std::span<std::byte> in, std::uint64_t /*sequence*/,
-                                 std::uint64_t /*grant*/) {
+                                 std::uint64_t /*grant*/, bool /*reuse_ordered*/ = false) {
         exchange(out, in);
     }
     [[nodiscard]] virtual std::string name() const = 0;

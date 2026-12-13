@@ -21,8 +21,9 @@ public:
     int register_direct(std::span<const std::byte> tx, std::span<std::byte> rx) override { return t_.register_direct(tx, rx); }
     void unregister_direct(int id) override { t_.unregister_direct(id); }
     [[nodiscard]] bool direct_capable() const noexcept override { return t_.direct_capable(); }
-    void exchange_direct(std::span<const std::byte> o, std::span<std::byte> i, std::uint64_t sequence, std::uint64_t grant) override {
-        t_.exchange_direct(o, i, sequence, grant);
+    void exchange_direct(std::span<const std::byte> o, std::span<std::byte> i, std::uint64_t sequence, std::uint64_t grant,
+                         bool reuse_ordered = false) override {
+        t_.exchange_direct(o, i, sequence, grant, reuse_ordered);
     }
     // Inherit exchange-then-callback, even when the backend supports overlap.
     [[nodiscard]] std::string name() const override { return t_.name(); }

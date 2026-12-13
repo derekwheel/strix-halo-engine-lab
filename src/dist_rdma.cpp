@@ -369,6 +369,16 @@ public:
         connect_with_peer();  // QP info over the control descriptor, RTR/RTS, receive tokens posted, barrier
     }
     ~RdmaTransport() override {
+        if (direct_sent_.load() != 0 || direct_fallback_.load() != 0 || direct_received_.load() != 0)
+            std::fprintf(stderr, "rdma: zero-copy sent %llu fallback %llu received %llu (of %llu messages sent); "
+                         "send-completion waits %llu, mean %.2f us\n",
+                         static_cast<unsigned long long>(direct_sent_.load()),
+                         static_cast<unsigned long long>(direct_fallback_.load()),
+                         static_cast<unsigned long long>(direct_received_.load()),
+                         static_cast<unsigned long long>(sent_.load()),
+                         static_cast<unsigned long long>(direct_send_waits_.load()),
+                         direct_send_waits_.load() ? static_cast<double>(direct_send_wait_ns_.load()) / 1e3 /
+                                                         static_cast<double>(direct_send_waits_.load()) : 0.0);
         sender_.reset();
         teardown();
         ::close(control_fd_);
@@ -697,7 +707,7 @@ public:
         r = DirectRegion{};
     }
     void exchange_direct(std::span<const std::byte> out, std::span<std::byte> in, std::uint64_t sequence,
-                         std::uint64_t grant) override {
+                         std::uint64_t grant, bool reuse_ordered = false) override {
         const int id = direct_pair(out, in);
         // Below STRIX_RDMA_DIRECT_MIN_BYTES there is little copy to save and the grant costs a WQE: both ranks see
         // the same size, so both skip the grant and the direct write for it.
@@ -737,6 +747,7 @@ public:
         }
         const std::uint64_t seq = ++sent_;
         try {
+            reap_send_completions();  // lazy, non-blocking: earlier writes this call did not wait for
             const auto offset = static_cast<std::uint64_t>(in.data() - r.rx);
             bytes_sent_ += out.size();
             if (injected_skip_ == 0 || seq != injected_skip_)
@@ -744,12 +755,19 @@ public:
                            static_cast<std::uint32_t>((seq & kImmSequence) | kImmDirect));
             ++direct_sent_;
             receive(in);  // the peer's message, on whichever path the peer took
-            // 3. The NIC reads the caller's `out` until this write completes: wait for it before returning.
-            if (reaped_through_.load(std::memory_order_relaxed) < seq && (injected_skip_ == 0 || seq != injected_skip_))
+            // 3. The NIC reads the caller's `out` until this write completes: wait for it before returning, unless the
+            // caller orders the reuse of `out` itself (reuse_ordered).
+            if (!reuse_ordered && reaped_through_.load(std::memory_order_relaxed) < seq &&
+                (injected_skip_ == 0 || seq != injected_skip_)) {
+                const auto w0 = std::chrono::steady_clock::now();
                 (void)wait_for(send_cq_, send_channel_, [this, seq](const ibv_wc& wc) {
                     reap_wc(wc);
                     return reaped_through_.load(std::memory_order_relaxed) >= seq;
                 }, "direct send completion");
+                direct_send_wait_ns_ += static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - w0).count());
+                ++direct_send_waits_;
+            }
         } catch (...) {
             error = std::current_exception();
             abort("RDMA direct exchange failed");
@@ -1392,6 +1410,8 @@ private:
     std::atomic<std::uint64_t> direct_sent_{0};
     std::atomic<std::uint64_t> direct_fallback_{0};
     std::atomic<std::uint64_t> direct_received_{0};
+    std::atomic<std::uint64_t> direct_send_waits_{0};    // zero-copy sends whose completion was not yet reaped
+    std::atomic<std::uint64_t> direct_send_wait_ns_{0};  // time those waits took
 };
 
 } // namespace
