@@ -5,9 +5,14 @@
 //   rank 0: strix-dist-tcp-probe rdma-listen PORT [SIZES...]   (RoCEv2; rdma-connect HOST PORT on rank 1)
 // "auto" pairs every live USB4 stream by handshake (usb4_host_auto) and prints the topology receipt.
 // STRIX_PROBE_GAPS_US=0,100,1000,3000 sets the idle gaps before each round trip (default 0).
+// STRIX_PROBE_GAP_BEFORE_EXCHANGE=1 applies the gap before the symmetric exchange too, so the exchange is
+// measured after an idle gap as well (the decode case); default 0: the gap only precedes the round trip.
 // STRIX_PROBE_KEEPALIVE_US=N fills each gap with 64-byte exchanges every N us instead of sleeping (an
 // experiment: does traffic during the gap keep the receive path from adding delay?).
 // STRIX_PROBE_ITERATIONS=N overrides the number of timed round trips per size and gap.
+// Every message of at least 16 bytes carries a payload stamp (the first and last 8 bytes) that both ranks
+// verify after every send/receive and exchange; a mismatch fails by name. The transport moves exactly these
+// bytes — there is no trailer above it here — so the check covers the whole message.
 // Prints one JSON line per message size and gap (rank 0).
 
 #include "strix/dist/communicator.hpp"
@@ -15,7 +20,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -28,6 +35,31 @@ std::vector<std::string> split(const std::string& text) {
     std::stringstream in(text);
     for (std::string item; std::getline(in, item, ',');) out.push_back(item);
     return out;
+}
+
+// The payload content receipt: the first and last 8 bytes of every message carry a stamp derived from the size
+// and the iteration; everything between stays 0x5a. Both ranks verify after every send/receive and exchange;
+// a mismatch fails by name (the transport moves exactly these bytes — there is no trailer above it here).
+void stamp_payload(std::vector<std::byte>& buf, std::uint64_t stamp) {
+    std::memcpy(buf.data(), &stamp, sizeof(stamp));
+    std::memcpy(buf.data() + buf.size() - sizeof(stamp), &stamp, sizeof(stamp));
+}
+void verify_payload(const std::vector<std::byte>& buf, std::uint64_t stamp, const char* what) {
+    std::uint64_t head = 0, tail = 0;
+    std::memcpy(&head, buf.data(), sizeof(head));
+    std::memcpy(&tail, buf.data() + buf.size() - sizeof(tail), sizeof(tail));
+    if (head != stamp || tail != stamp)
+        throw std::runtime_error(std::string(what) + ": payload stamp mismatch (head " + std::to_string(head) +
+                                 ", tail " + std::to_string(tail) + ", expected " + std::to_string(stamp) + ")");
+    for (std::size_t j = sizeof(head); j + sizeof(tail) < buf.size(); ++j)
+        if (buf[j] != std::byte{0x5a})
+            throw std::runtime_error(std::string(what) + ": payload byte " + std::to_string(j) + " is not 0x5a");
+}
+double mean_of(const std::vector<double>& v) {
+    if (v.empty()) return 0.0;
+    double s = 0;
+    for (double x : v) s += x;
+    return s / static_cast<double>(v.size());
 }
 } // namespace
 
@@ -63,6 +95,9 @@ int main(int argc, char** argv) try {
     if (sizes.empty()) sizes = {64, 4096, 20480, 102400, 409600};
     unsigned keepalive = 0;
     if (const char* k = ::strix::levers::raw("STRIX_PROBE_KEEPALIVE_US")) keepalive = static_cast<unsigned>(std::stoul(k));
+    unsigned gap_before_exchange = 0;
+    if (const char* gx = ::strix::levers::raw("STRIX_PROBE_GAP_BEFORE_EXCHANGE"))
+        gap_before_exchange = static_cast<unsigned>(std::stoul(gx));
     std::vector<std::byte> tick(64, std::byte{0x11}), tock(64);
     std::vector<unsigned> gaps{0};
     if (const char* g = ::strix::levers::raw("STRIX_PROBE_GAPS_US")) {
@@ -72,10 +107,13 @@ int main(int argc, char** argv) try {
     for (const auto size : sizes)
         for (const auto gap : gaps) {
             std::vector<std::byte> out(size, std::byte{0x5a}), in(size);
+            const bool check_content = size >= 16;  // the both-ends stamps need 16 bytes
             unsigned iterations = size > (std::size_t{1} << 20U) ? 10U : gap >= 1000U ? 200U : size <= 4096 ? 2000U : 300U;
             if (const char* it = ::strix::levers::raw("STRIX_PROBE_ITERATIONS"); it && *it) iterations = static_cast<unsigned>(std::stoul(it));
             std::vector<double> rtt, xchg;
             for (unsigned i = 0; i < iterations + (iterations >= 100U ? 20U : 2U); ++i) {
+                const std::uint64_t stamp = (static_cast<std::uint64_t>(size) << 20) | i;
+                if (check_content) stamp_payload(out, stamp);
                 if (gap && keepalive) {
                     // Both ranks run the same number of keep-alive exchanges, then the timed round trip.
                     for (unsigned t = 0; t < gap / keepalive; ++t) {
@@ -89,10 +127,15 @@ int main(int argc, char** argv) try {
                 if (leader) { transport->send(out); transport->receive(in); }
                 else { transport->receive(in); transport->send(out); }
                 const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
-                // Symmetric exchange (both ranks send and receive at once), the pattern of one layer.
+                if (check_content) verify_payload(in, stamp, "send/receive");
+                // Symmetric exchange (both ranks send and receive at once), the pattern of one layer. With
+                // STRIX_PROBE_GAP_BEFORE_EXCHANGE it runs after an idle gap too, so the exchange is measured
+                // after idle as well — the decode case.
+                if (gap_before_exchange && gap) std::this_thread::sleep_for(std::chrono::microseconds(gap));
                 start = std::chrono::steady_clock::now();
                 transport->exchange(out, in);
                 const double x = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+                if (check_content) verify_payload(in, stamp, "exchange");
                 if (i >= (iterations >= 100U ? 20U : 2U)) { rtt.push_back(us); xchg.push_back(x); }
             }
             std::sort(rtt.begin(), rtt.end());
@@ -102,7 +145,8 @@ int main(int argc, char** argv) try {
                 std::cout << "{\"transport\":\"" << transport->name() << "\",\"bytes\":" << size << ",\"gap_us\":" << gap
                           << ",\"keepalive_us\":" << keepalive
                           << ",\"rtt_p50_us\":" << at(rtt, 0.5) << ",\"rtt_p99_us\":" << at(rtt, 0.99) << ",\"exchange_p50_us\":"
-                          << at(xchg, 0.5) << ",\"exchange_p99_us\":" << at(xchg, 0.99) << "}\n";
+                          << at(xchg, 0.5) << ",\"exchange_p99_us\":" << at(xchg, 0.99) << ",\"rtt_mean_us\":" << mean_of(rtt)
+                          << ",\"exchange_mean_us\":" << mean_of(xchg) << "}\n";
         }
     return 0;
 } catch (const std::exception& error) {
