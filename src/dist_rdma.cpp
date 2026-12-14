@@ -50,6 +50,7 @@
 
 #include "strix/dist/transport.hpp"
 #include "strix/env_flags.hpp"
+#include "dist_rdma_protocol.hpp"
 
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -92,6 +93,7 @@
 #endif
 
 namespace strix::dist {
+namespace rp = rdma_protocol;  // the wire rules, tested without hardware (tests/dist_rdma_protocol_tests.cpp)
 namespace {
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("dist transport: " + what); }
@@ -110,8 +112,8 @@ std::string wc_status_text(int status) { return ibv_wc_status_str(static_cast<ib
 // The RoCE v2 GIDs of one device, from sysfs: the index, the 16 GID bytes and the type ("RoCE v2" or "RoCE v1").
 // The type decides: a GID whose index moved under a renumbering must not be taken for
 // RoCE v2 because its address matches.
-std::vector<std::tuple<int, ibv_gid, std::string>> read_gids(const std::string& device) {
-    std::vector<std::tuple<int, ibv_gid, std::string>> gids;
+std::vector<rp::GidEntry> read_gids(const std::string& device) {
+    std::vector<rp::GidEntry> gids;
     const std::string base = "/sys/class/infiniband/" + device + "/ports/1/";
     for (int index = 0; index < 256; ++index) {
         std::FILE* raw = std::fopen((base + "gids/" + std::to_string(index)).c_str(), "r");
@@ -120,15 +122,8 @@ std::vector<std::tuple<int, ibv_gid, std::string>> read_gids(const std::string& 
         const bool has = std::fgets(text, sizeof(text), raw) != nullptr;
         std::fclose(raw);
         if (!has) break;
-        ibv_gid gid{};
-        unsigned int words[8] = {};
-        if (std::sscanf(text, "%4x:%4x:%4x:%4x:%4x:%4x:%4x:%4x", &words[0], &words[1], &words[2], &words[3], &words[4],
-                        &words[5], &words[6], &words[7]) != 8)
-            continue;
-        for (int word = 0; word < 8; ++word) {
-            gid.raw[word * 2] = static_cast<std::uint8_t>((words[word] >> 8) & 0xffU);
-            gid.raw[word * 2 + 1] = static_cast<std::uint8_t>(words[word] & 0xffU);
-        }
+        const std::optional<rp::Gid> gid = rp::parse_sysfs_gid(text);
+        if (!gid) continue;
         std::string type;
         raw = std::fopen((base + "gid_attrs/types/" + std::to_string(index)).c_str(), "r");
         if (raw) {
@@ -138,19 +133,15 @@ std::vector<std::tuple<int, ibv_gid, std::string>> read_gids(const std::string& 
             }
             std::fclose(raw);
         }
-        gids.emplace_back(index, gid, type);
+        gids.push_back(rp::GidEntry{index, *gid, type});
     }
     return gids;
 }
 
-ibv_gid ipv4_mapped(const std::string& address) {
-    ibv_gid gid{};
-    gid.raw[10] = 0xffU;
-    gid.raw[11] = 0xffU;
-    in_addr parsed{};
-    if (::inet_pton(AF_INET, address.c_str(), &parsed) != 1) fail("STRIX_RDMA_SGID_IP is not an IPv4 address");
-    std::memcpy(&gid.raw[12], &parsed.s_addr, 4);  // network order already
-    return gid;
+rp::Gid ipv4_mapped(const std::string& address) {
+    const std::optional<rp::Gid> gid = rp::ipv4_mapped_gid(address);
+    if (!gid) fail("STRIX_RDMA_SGID_IP is not an IPv4 address");
+    return *gid;
 }
 
 // This rank's device, GID index and GID: STRIX_RDMA_DEV picks the device (else the one whose RoCE v2 GID table
@@ -179,20 +170,16 @@ RdmaEndpoint find_endpoint(const std::string& control_local_ip) {
     ibv_free_device_list(devices);
     if (names.empty()) fail("no RDMA devices found");
 
-    const ibv_gid want = ipv4_mapped(want_ip);
+    const rp::Gid want = ipv4_mapped(want_ip);
     std::vector<std::string> considered;
     for (const std::string& name : names) {
         if (forced_device_env && *forced_device_env && name != forced_device_env) continue;
         considered.push_back(name);
-        for (const auto& [index, gid, type] : read_gids(name)) {
-            if (type.empty()) continue;
-            if (type != "RoCE v2") continue;
-            if (forced_index >= 0) {
-                if (index == forced_index) return RdmaEndpoint{name, index, gid};
-                continue;
-            }
-            if (std::memcmp(gid.raw, want.raw, sizeof(gid.raw)) != 0) continue;
-            return RdmaEndpoint{name, index, gid};
+        const std::vector<rp::GidEntry> table = read_gids(name);
+        if (const std::optional<std::size_t> pick = rp::pick_gid(table, want, forced_index)) {
+            RdmaEndpoint endpoint{name, table[*pick].index, {}};
+            std::memcpy(endpoint.gid.raw, table[*pick].gid.data(), sizeof(endpoint.gid.raw));
+            return endpoint;
         }
     }
     std::string why = "no RoCE v2 GID for " + want_ip;
@@ -219,12 +206,7 @@ constexpr std::uint32_t cq_depth = 512;
 constexpr std::size_t default_slot_bytes = 256UL * 1024UL * 1024UL;  // STRIX_RDMA_SLOT_MIB
 
 // What the two ranks tell each other over the control descriptor before the queue pairs meet.
-// The immediate of every message write: the sender sequence in the low 30 bits (checked against the receiver 64-bit
-// count modulo 2^30), bit 31 = big path (acknowledged), bit 30 = zero-copy (written into the caller own buffer),
-// neither = window.
-constexpr std::uint32_t kImmSequence = 0x3fffffffU;
-constexpr std::uint32_t kImmDirect = 0x40000000U;
-constexpr std::uint32_t kImmBig = 0x80000000U;
+// The immediate of every message write: rp::host_imm (dist_rdma_protocol.hpp).
 
 struct RdmaInfo {
     std::uint32_t magic;
@@ -427,14 +409,14 @@ public:
             note_peer_response();
             return;
         }
-        // WRITE_WITH_IMM: the message. The immediate carries the sequence in its low 31 bits and the path in its
-        // top bit. The sequence check is always on: any ordering or slot-reuse violation fails here by name, and
-        // the trailer's own sequence check above the transport is the second line of defense.
+        // WRITE_WITH_IMM: the message. The immediate carries the sequence in its low 30 bits and the path in its
+        // top two (rp::host_imm). The sequence check is always on: any ordering or slot-reuse violation fails here
+        // by name, and the trailer's own sequence check above the transport is the second line of defense.
         const std::uint64_t expected = ++received_;
-        if ((wc.imm_data & kImmSequence) != static_cast<std::uint32_t>(expected & kImmSequence))
+        if (!rp::host_sequence_matches(wc.imm_data, expected))
             connection_failed("sequence mismatch: this rank expects message " + std::to_string(expected) +
-                              ", the peer's completion carries " + std::to_string(wc.imm_data & kImmSequence));
-        if (wc.imm_data & kImmDirect) {  // zero-copy: the peer's NIC wrote the data into the caller's own buffer
+                              ", the peer's completion carries " + std::to_string(wc.imm_data & rp::kImmSequence));
+        if (rp::host_path(wc.imm_data) == rp::HostPath::direct) {  // zero-copy: the peer's NIC wrote the data into the caller's own buffer
             if (!direct_active())
                 connection_failed("a direct message arrived but this rank has no registered region");
             pending_queue_.push_back(PendingMessage{expected, wc.byte_len, false, {}, true});
@@ -443,7 +425,7 @@ public:
             note_peer_response();
             return;
         }
-        if (wc.imm_data & kImmBig) {  // big path: copy out of the RX slot and acknowledge at once
+        if (rp::host_path(wc.imm_data) == rp::HostPath::big) {  // big path: copy out of the RX slot and acknowledge at once
             if (wc.byte_len > slot_bytes_)
                 connection_failed("a " + std::to_string(wc.byte_len) + "-byte message exceeds the RDMA slot");
             PendingMessage m;
@@ -613,7 +595,7 @@ public:
                    reaped_through_.load(std::memory_order_relaxed) >= sequence - window_slots_);
             const std::uint64_t slot = sequence % window_slots_;
             const std::uint64_t remote = peer_window_base_ + slot * window_slot_bytes_;
-            const std::uint32_t imm = static_cast<std::uint32_t>(sequence & kImmSequence);  // bits 30-31 clear = window
+            const std::uint32_t imm = rp::host_imm(sequence, rp::HostPath::window);
             bytes_sent_ += out.size();
             if (out.size() <= static_cast<std::size_t>(inline_limit_)) {
                 // Inline: the driver copies the data into the WQE at post time; no slot, no copy.
@@ -756,7 +738,7 @@ public:
             bytes_sent_ += out.size();
             if (injected_skip_ == 0 || seq != injected_skip_)
                 post_write(seq, out.data(), out.size(), r.peer_rx + offset, r.peer_rx_rkey, r.tx_mr->lkey,
-                           static_cast<std::uint32_t>((seq & kImmSequence) | kImmDirect));
+                           rp::host_imm(seq, rp::HostPath::direct));
             ++direct_sent_;
             receive(in);  // the peer's message, on whichever path the peer took
             // 3. The NIC reads the caller's `out` until this write completes: wait for it before returning, unless the
@@ -962,25 +944,10 @@ private:
         write_all(&mine, sizeof(mine));
         read_all(&theirs, sizeof(theirs));
         if (theirs.magic != info_magic) fail("the peer is not an RDMA rank");
-        if (theirs.version != info_version)
-            fail("RDMA protocol version mismatch: this rank " + std::to_string(info_version) + ", the peer " +
-                 std::to_string(theirs.version));
-        if (theirs.slot_bytes != slot_bytes_)
-            fail("RDMA slot mismatch: this rank " + std::to_string(slot_bytes_) + " bytes, the peer " +
-                 std::to_string(theirs.slot_bytes));
-        if ((theirs.window_slots != 0) != (window_slots_ != 0))
-            fail("RDMA window mismatch: the window is enabled on one rank only (this rank " +
-                 std::to_string(window_slots_) + " slots, the peer " + std::to_string(theirs.window_slots) +
-                 "; STRIX_RDMA_WINDOW_MIB must be the same on both ranks)");
-        if (window_slots_ != 0) {
-            if (theirs.window_slots != window_slots_)
-                fail("RDMA window slot-count mismatch: this rank " + std::to_string(window_slots_) + ", the peer " +
-                     std::to_string(theirs.window_slots) + "; STRIX_RDMA_WINDOW_SLOTS must match on both ranks");
-            if (theirs.window_slot_bytes != window_slot_bytes_)
-                fail("RDMA window slot-size mismatch: this rank " + std::to_string(window_slot_bytes_) + ", the peer " +
-                     std::to_string(theirs.window_slot_bytes) +
-                     "; STRIX_RDMA_WINDOW_MIB must match on both ranks");
-        }
+        const std::string mismatch =
+            rp::host_config_mismatch(rp::HostConfig{info_version, slot_bytes_, window_slots_, window_slot_bytes_},
+                                     rp::HostConfig{theirs.version, theirs.slot_bytes, theirs.window_slots, theirs.window_slot_bytes});
+        if (!mismatch.empty()) fail(mismatch);
         peer_rx_base_ = theirs.rx_base;
         peer_rx_rkey_ = theirs.rx_rkey;
         peer_window_base_ = theirs.window_base;
@@ -1147,7 +1114,7 @@ private:
         std::memcpy(tx_, message.data(), message.size());
         bytes_sent_ += message.size();
         post_write(sequence, tx_, message.size(), peer_rx_base_, peer_rx_rkey_, tx_mr_->lkey,
-                   static_cast<std::uint32_t>((sequence & kImmSequence) | kImmBig));
+                   rp::host_imm(sequence, rp::HostPath::big));
     }
 
     void post_acknowledgement(std::uint32_t acknowledged_sequence) {
@@ -1439,15 +1406,9 @@ private:
 // names the cause; start() and finish() throw from then on.
 class RdmaGpuDirect final : public DeviceExchange {
 public:
-    struct Header {
-        std::uint64_t magic, sequence, bytes, plan, request;
-        std::uint32_t tag, layer;
-        std::uint64_t pad[2];
-    };
-    static_assert(sizeof(Header) == 64);
-    static constexpr std::uint64_t kHeaderMagic = 0x4447524d44524753ULL;  // "SGRDMRGD"
+    using Header = rp::GpuHeader;
     static constexpr std::uint32_t kInfoMagic = 0x44475244U;               // "DRGD"
-    static constexpr std::uint32_t kInfoVersion = 1;
+    static constexpr std::uint32_t kInfoVersion = 2;  // 2: the part size
     static constexpr std::size_t kEvents = 256;     // per-sequence events: the host may run ahead of the device
     static constexpr std::size_t kGrantOffset = 3840;  // inbox page: headers at [0, depth * 64), the grant word here
 
@@ -1512,7 +1473,7 @@ public:
         const std::uint64_t s = ++started_;
         // The event ring: the host may enqueue ahead of the device, but not by more than kEvents exchanges.
         if (s > kEvents) wait_progress(s - kEvents);
-        Job job{s, bytes, Header{kHeaderMagic, s, bytes, identity.plan, identity.request, identity.tag, identity.layer, {0, 0}}};
+        Job job{s, bytes, Header{rp::kGpuHeaderMagic, s, bytes, identity.plan, identity.request, identity.tag, identity.layer, {0, 0}}};
         // Send straight from the caller's buffer when its allocation is registered (or registrable): no TX-slot copy.
         // The NIC reads it once the producer event says it is complete; finish() keeps the stream from reusing it
         // until the send completed. Otherwise the copy into TX slot (s - 1) % depth, as before.
@@ -1589,19 +1550,9 @@ private:
         std::uint32_t tx_lkey = 0;
         std::uint32_t parts = 1;
     };
-    // The part size of a message: messages of at least kMinSplit move as max(2, ceil(bytes / STRIX_RDMA_GPU_PART_KIB))
-    // even parts (rounded up to 4 KiB, at most kMaxParts): measured, fewer even parts beat many small ones, and two
-    // beat one (the copy-out of the first overlaps the second). Both ranks compute it from the same size.
-    [[nodiscard]] std::size_t part_size(std::size_t bytes) const noexcept {
-        if (setup_.part_bytes == 0 || bytes < kMinSplit) return bytes;
-        std::size_t parts = std::max<std::size_t>(2, (bytes + setup_.part_bytes - 1) / setup_.part_bytes);
-        parts = std::min(parts, kMaxParts);
-        return ((bytes + parts - 1) / parts + 4095) & ~std::size_t{4095};
-    }
-    [[nodiscard]] std::uint32_t part_count(std::size_t bytes) const noexcept {
-        const std::size_t part = part_size(bytes);
-        return static_cast<std::uint32_t>((bytes + part - 1) / part);
-    }
+    // Pipelining (rp::gpu_part_size): both ranks compute the parts from the same size and STRIX_RDMA_GPU_PART_KIB.
+    [[nodiscard]] std::size_t part_size(std::size_t bytes) const noexcept { return rp::gpu_part_size(bytes, setup_.part_bytes); }
+    [[nodiscard]] std::uint32_t part_count(std::size_t bytes) const noexcept { return rp::gpu_part_count(bytes, setup_.part_bytes); }
     // A caller allocation registered for direct sends, keyed by its range and HIP buffer id (a freed and reallocated
     // range gets a new id, so a stale registration is never used). Caller thread only.
     struct TxRegion {
@@ -1641,11 +1592,9 @@ private:
         std::uint32_t mtu, depth;
         std::uint64_t stride, slot_bytes, rx_base;
         std::uint32_t rx_rkey, inbox_rkey;
-        std::uint64_t inbox_base;
+        std::uint64_t inbox_base, part_bytes;
     };
     static constexpr std::size_t kRxFlag = 0, kTxDone = 8, kRxParts = 16;  // u64 indices in the host-mapped flag page
-    static constexpr std::size_t kMaxParts = 127;  // the immediate's part field
-    static constexpr std::size_t kMinSplit = std::size_t{32} << 10U;  // smaller messages: one write
 
     static void check(hipError_t e, const char* what) {
         if (e != hipSuccess) throw std::runtime_error(std::string("rdma gpu-direct: ") + what + ": " + hipGetErrorString(e));
@@ -1695,13 +1644,15 @@ private:
         }
     }
     void setup_queue_pair() {
-        send_cq_ = ibv_create_cq(host_.context_, 2048, nullptr, nullptr, 0);
-        recv_cq_ = ibv_create_cq(host_.context_, 2048, nullptr, nullptr, 0);
+        const rp::GpuQueueDepths queues = rp::gpu_queue_depths(setup_.depth);
+        recv_depth_ = queues.receive;
+        send_cq_ = ibv_create_cq(host_.context_, static_cast<int>(queues.completion), nullptr, nullptr, 0);
+        recv_cq_ = ibv_create_cq(host_.context_, static_cast<int>(queues.completion), nullptr, nullptr, 0);
         if (send_cq_ == nullptr || recv_cq_ == nullptr) throw std::runtime_error("rdma gpu-direct: ibv_create_cq failed");
         ibv_qp_init_attr init{};
         init.send_cq = send_cq_;
         init.recv_cq = recv_cq_;
-        init.cap = ibv_qp_cap{1024, kRecvDepth, 1, 1, 128};  // up to depth x kMaxParts writes in flight
+        init.cap = ibv_qp_cap{queues.send, queues.receive, 1, 1, 128};  // every granted slot's parts in flight
         init.qp_type = IBV_QPT_RC;
         qp_ = ibv_create_qp(host_.pd_, &init);
         if (qp_ == nullptr) throw std::runtime_error("rdma gpu-direct: ibv_create_qp failed");
@@ -1731,6 +1682,7 @@ private:
         mine.depth = setup_.depth;
         mine.stride = stride_;
         mine.slot_bytes = setup_.slot_bytes;
+        mine.part_bytes = setup_.part_bytes;
         mine.rx_base = static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(rx_dev_));
         mine.rx_rkey = rx_mr_->rkey;
         mine.inbox_rkey = inbox_mr_->rkey;
@@ -1740,11 +1692,9 @@ private:
         if (theirs.magic != kInfoMagic || theirs.version != kInfoVersion)
             throw std::runtime_error("rdma gpu-direct: the peer did not set up the same GPU-direct exchange");
         if (theirs.ok != 1U) throw std::runtime_error("rdma gpu-direct declined: the peer could not set it up (see its log)");
-        if (theirs.depth != mine.depth || theirs.slot_bytes != mine.slot_bytes || theirs.stride != mine.stride)
-            throw std::runtime_error("rdma gpu-direct: depth or slot size differ between the ranks (this rank " +
-                                     std::to_string(mine.depth) + " x " + std::to_string(mine.slot_bytes) + ", the peer " +
-                                     std::to_string(theirs.depth) + " x " + std::to_string(theirs.slot_bytes) +
-                                     "; STRIX_RDMA_GPU_DEPTH / STRIX_RDMA_GPU_SLOT_MIB must match)");
+        const std::string mismatch = rp::gpu_config_mismatch(rp::GpuConfig{mine.depth, mine.slot_bytes, mine.stride, mine.part_bytes},
+                                                             rp::GpuConfig{theirs.depth, theirs.slot_bytes, theirs.stride, theirs.part_bytes});
+        if (!mismatch.empty()) throw std::runtime_error(mismatch);
         peer_rx_ = theirs.rx_base;
         peer_rx_rkey_ = theirs.rx_rkey;
         peer_inbox_ = theirs.inbox_base;
@@ -1775,7 +1725,7 @@ private:
         if (ibv_modify_qp(qp_, &attr, IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
                                           IBV_QP_MAX_QP_RD_ATOMIC) != 0)
             throw std::runtime_error("rdma gpu-direct: ibv_modify_qp RTR->RTS failed");
-        for (std::uint32_t i = 0; i < kRecvDepth; ++i) post_receive();
+        for (std::uint32_t i = 0; i < recv_depth_; ++i) post_receive();
         // Barrier: both queue pairs in RTS, receives posted, before either rank writes (its first grant included).
         std::uint64_t token = kInfoMagic, peer_token = 0;
         host_.exchange(std::as_bytes(std::span(&token, 1)), std::as_writable_bytes(std::span(&peer_token, 1)));
@@ -1822,15 +1772,12 @@ private:
             wr.num_sge = 1;
             wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
             wr.send_flags = last ? IBV_SEND_SIGNALED : 0;
-            wr.imm_data = imm_of(s, i, last);
+            wr.imm_data = rp::gpu_imm(s, i, last);
             wr.wr.rdma.remote_addr = peer_rx_ + offset + at;
             wr.wr.rdma.rkey = peer_rx_rkey_;
             ibv_send_wr* bad = nullptr;
             if (ibv_post_send(qp_, &wr, &bad) != 0) throw std::runtime_error("rdma gpu-direct: ibv_post_send (payload) failed");
         }
-    }
-    static std::uint32_t imm_of(std::uint64_t s, std::uint32_t part, bool last) noexcept {
-        return static_cast<std::uint32_t>(((s & 0xffffffU) << 8U) | (last ? 0x80U : 0U) | (part & 0x7fU));
     }
 
     void wait_progress(std::uint64_t through) {
@@ -1882,16 +1829,15 @@ private:
                     if (wcs[i].status != IBV_WC_SUCCESS) throw std::runtime_error(std::string("receive completion: ") + ibv_wc_status_str(wcs[i].status));
                     post_receive();
                     const std::uint64_t expected = arrived_ + 1;
-                    const std::uint32_t imm = wcs[i].imm_data;
-                    if ((imm >> 8U) != static_cast<std::uint32_t>(expected & 0xffffffU) || (imm & 0x7fU) != arrived_part_)
+                    const rp::GpuImm imm = rp::gpu_imm_fields(wcs[i].imm_data);
+                    if (!rp::gpu_imm_expected(wcs[i].imm_data, expected, arrived_part_))
                         throw std::runtime_error("sequence mismatch: this rank expects part " + std::to_string(arrived_part_) +
                                                  " of the peer's exchange " + std::to_string(expected) + ", the completion carries part " +
-                                                 std::to_string(imm & 0x7fU) + " of " + std::to_string(imm >> 8U));
-                    ++parts_arrived_;
-                    if ((imm & 0x80U) != 0) {
+                                                 std::to_string(imm.part) + " of " + std::to_string(imm.sequence24));
+                    parts_.arrived(imm.last);  // a last part stays unpublished until its message's header check
+                    if (imm.last) {
                         arrived_ = expected;
                         arrived_part_ = 0;
-                        message_ends_.push_back(parts_arrived_);  // held back until this message's header check
                     } else {
                         ++arrived_part_;
                     }
@@ -1951,15 +1897,14 @@ private:
                     if (posted && arrived_ >= s) {
                         Header peer{};
                         std::memcpy(&peer, inbox_ + ((s - 1) % setup_.depth) * sizeof(Header), sizeof(Header));
-                        if (peer.magic != kHeaderMagic || peer.sequence != s || peer.bytes != cur.bytes || peer.plan != cur.header.plan ||
-                            peer.request != cur.header.request || peer.tag != cur.header.tag || peer.layer != cur.header.layer)
+                        if (!rp::same_exchange(peer, cur.header))
                             throw std::runtime_error("the peer's exchange " + std::to_string(s) + " differs (peer: sequence " +
                                                      std::to_string(peer.sequence) + ", " + std::to_string(peer.bytes) + " bytes, tag " +
                                                      std::to_string(peer.tag) + ", layer " + std::to_string(peer.layer) + "; this rank: " +
                                                      std::to_string(cur.bytes) + " bytes, tag " + std::to_string(cur.header.tag) +
                                                      ", layer " + std::to_string(cur.header.layer) + ")");
-                        message_ends_.pop_front();  // header checked: its last part may be published
-                        publish_parts();
+                        if (!parts_.checked()) throw std::runtime_error("internal: a header check without an arrived message");
+                        publish_parts();  // header checked: its last part may be published
                         __atomic_store_n(&flags_host_[kRxFlag], s, __ATOMIC_RELEASE);
                         const auto now = std::chrono::steady_clock::now();
                         {
@@ -2023,7 +1968,7 @@ private:
         tx_dev_ = rx_dev_ = nullptr;
     }
 
-    static constexpr std::uint32_t kRecvDepth = 640;  // >= depth x kMaxParts arrivals in flight
+    std::uint32_t recv_depth_ = 0;  // rp::gpu_queue_depths: >= depth x kGpuMaxParts arrivals in flight
     RdmaTransport& host_;
     RdmaGpuDirectSetup setup_;
     std::size_t stride_ = 0, arena_bytes_ = 0;
@@ -2052,14 +1997,12 @@ private:
     // Caller side.
     std::atomic<std::uint64_t> started_{0}, finished_{0};
     // Progress thread.
-    std::uint64_t arrived_ = 0, tx_done_ = 0, grant_sent_ = 0, idle_passes_ = 0, parts_arrived_ = 0;
+    std::uint64_t arrived_ = 0, tx_done_ = 0, grant_sent_ = 0, idle_passes_ = 0;
     std::uint32_t arrived_part_ = 0;
-    // Cumulative part counts at the end of each fully arrived message not yet header-checked (progress thread); the
-    // published count stops one short of the first of them, so a message's last part is visible only once checked.
-    std::deque<std::uint64_t> message_ends_;
+    rp::GpuPartCount parts_;  // arrived parts; a message's last part counts as published only after its header check
     std::uint64_t parts_published_ = 0;
     void publish_parts() noexcept {
-        const std::uint64_t cap = message_ends_.empty() ? parts_arrived_ : message_ends_.front() - 1;
+        const std::uint64_t cap = parts_.published();
         if (cap > parts_published_) {
             parts_published_ = cap;
             __atomic_store_n(&flags_host_[kRxParts], cap, __ATOMIC_RELEASE);
@@ -2208,6 +2151,7 @@ RdmaGpuDirectSetup rdma_gpu_direct_setup_from_env() {
 #include "strix/dist/transport.hpp"
 
 namespace strix::dist {
+namespace rp = rdma_protocol;  // the wire rules, tested without hardware (tests/dist_rdma_protocol_tests.cpp)
 namespace {
 [[noreturn]] void unavailable() {
     throw std::invalid_argument("this build has no RDMA transport: it needs Linux, the rdma-core headers and libibverbs at "

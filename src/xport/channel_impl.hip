@@ -7,6 +7,7 @@
 #include "small_progress.hpp"
 #include "failure_log.hpp"
 #include "stream_retirement.hpp"
+#include "zero_copy_grant.hpp"
 #include "../dist/worker_affinity.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_argmax_core.hpp"
@@ -951,7 +952,7 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
                     void exchange(std::span<const std::byte> out, std::span<std::byte> in) const {
                         transport.exchange_direct(out, in, sequence, grant, true);
                     }
-                } direct{*transport_, job.sequence, std::max<std::uint64_t>(job.sequence, job.released + slots_)};
+                } direct{*transport_, job.sequence, zero_copy_grant(job.sequence, job.released, slots_)};
                 exchange_frame(direct, tx_slot(job.sequence), rx, job.bytes, t);
             } else {
                 exchange_frame(link, (job.seal ? seal_tx_ : tx_slot(job.sequence)) + job.head, rx + job.head,
