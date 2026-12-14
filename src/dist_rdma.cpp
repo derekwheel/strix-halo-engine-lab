@@ -1836,9 +1836,10 @@ private:
     void wait_progress(std::uint64_t through) {
         std::unique_lock lock(mutex_);
         const auto deadline = std::chrono::steady_clock::now() + setup_.timeout;
-        while (published_.load(std::memory_order_acquire) < through && !failed_.load(std::memory_order_acquire))
-            if (cv_.wait_until(lock, deadline) == std::cv_status::timeout) break;
-        if (published_.load(std::memory_order_acquire) < through && !failed_.load(std::memory_order_acquire))
+        const bool reached = cv_.wait_until(lock, deadline, [&] {
+            return published_.load(std::memory_order_acquire) >= through || failed_.load(std::memory_order_acquire);
+        });
+        if (!reached)
             throw std::runtime_error("rdma gpu-direct: the host ran " + std::to_string(kEvents) + " exchanges ahead of the device");
         lock.unlock();
         throw_if_failed();
