@@ -2033,6 +2033,7 @@ Removal candidates, not proven dead.
 | `STRIX_RDMA_GID_INDEX` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_GPU_DEPTH` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_GPU_DIRECT` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_GPU_PART_KIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_GPU_SLOT_MIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_GPU_TX_DIRECT` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES` | number | site | unclassified | `docs/engine/transport/communicator.md` |

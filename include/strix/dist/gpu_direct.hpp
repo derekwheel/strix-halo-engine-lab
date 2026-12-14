@@ -202,6 +202,7 @@ struct GpuDirectSetup {
 struct RdmaGpuDirectSetup {
     std::uint32_t depth = 4;                          // slots per direction (2..32)
     std::size_t slot_bytes = std::size_t{8} << 20U;   // capacity(): larger messages are chunked by the communicator
+    std::size_t part_bytes = std::size_t{64} << 10U;  // pipelining: write a message in parts of this size (0: one write)
     std::chrono::milliseconds timeout{30000};
 };
 [[nodiscard]] RdmaGpuDirectSetup rdma_gpu_direct_setup_from_env();

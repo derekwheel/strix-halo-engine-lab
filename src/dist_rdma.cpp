@@ -1492,7 +1492,8 @@ public:
     [[nodiscard]] std::string receipt() const {
         return "rdma gpu-direct: " + host_.endpoint_.device + ", depth " + std::to_string(setup_.depth) + ", slot " +
                std::to_string(setup_.slot_bytes) + " bytes, dma-buf arenas " + std::to_string(arena_bytes_ >> 20) +
-               " MiB per direction, qpn " + std::to_string(qp_->qp_num);
+               " MiB per direction, parts " + (setup_.part_bytes ? std::to_string(setup_.part_bytes >> 10U) + " KiB" : std::string("off")) +
+               ", qpn " + std::to_string(qp_->qp_num);
     }
     [[nodiscard]] std::string failure() const override {
         std::lock_guard lock(failure_mutex_);
@@ -1533,6 +1534,11 @@ public:
         }
         check(hipEventRecord(producer_[(s - 1) % kEvents], stream), "producer event");
         bytes_[(s - 1) % kEvents] = bytes;
+        // Pipelining (STRIX_RDMA_GPU_PART_KIB): the message moves as `parts` writes; both ranks count parts the same way.
+        const std::uint32_t parts = part_count(bytes);
+        job.parts = parts;
+        parts_base_[(s - 1) % kEvents] = parts_started_;
+        parts_started_ += parts;
         {
             std::lock_guard lock(mutex_);
             jobs_.push_back(job);
@@ -1543,10 +1549,26 @@ public:
         throw_if_failed();
         const std::uint64_t s = ++finished_;
         if (s > started_) throw std::logic_error("rdma gpu-direct: finish() without start()");
-        check(hipStreamWaitValue64(stream, flags_dev_ + kRxFlag, s, hipStreamWaitValueGte, ~std::uint64_t{0}), "RX wait");
-        if (remote != nullptr)
-            check(hipMemcpyAsync(remote, rx_dev_ + ((s - 1) % setup_.depth) * stride_, bytes_[(s - 1) % kEvents],
-                                 hipMemcpyDeviceToDevice, stream), "consumer copy");
+        const std::size_t bytes = bytes_[(s - 1) % kEvents];
+        const std::uint32_t parts = part_count(bytes);
+        auto* const slot = rx_dev_ + ((s - 1) % setup_.depth) * stride_;
+        if (parts > 1) {
+            // Each part is copied out as soon as it lands, while the later parts are still on the wire; the final wait
+            // on the header-checked flag keeps later work behind the identity check.
+            const std::uint64_t base = parts_base_[(s - 1) % kEvents];
+            for (std::uint32_t i = 0; i < parts; ++i) {
+                const std::size_t part = part_size(bytes), at = static_cast<std::size_t>(i) * part;
+                check(hipStreamWaitValue64(stream, flags_dev_ + kRxParts, base + i + 1, hipStreamWaitValueGte, ~std::uint64_t{0}), "RX part wait");
+                if (remote != nullptr)
+                    check(hipMemcpyAsync(static_cast<std::byte*>(remote) + at, slot + at, std::min(part, bytes - at),
+                                         hipMemcpyDeviceToDevice, stream), "consumer part copy");
+            }
+            check(hipStreamWaitValue64(stream, flags_dev_ + kRxFlag, s, hipStreamWaitValueGte, ~std::uint64_t{0}), "RX wait");
+        } else {
+            check(hipStreamWaitValue64(stream, flags_dev_ + kRxFlag, s, hipStreamWaitValueGte, ~std::uint64_t{0}), "RX wait");
+            if (remote != nullptr)
+                check(hipMemcpyAsync(remote, slot, bytes, hipMemcpyDeviceToDevice, stream), "consumer copy");
+        }
         check(hipEventRecord(consumer_[(s - 1) % kEvents], stream), "consumer event");
         // Sent from the caller's buffer: later work on this stream may overwrite it only once the NIC has read it.
         if (tx_from_caller_[(s - 1) % kEvents] != 0)
@@ -1565,7 +1587,19 @@ private:
         Header header{};
         std::uint64_t tx_addr = 0;  // nonzero: send from this caller address (registered region), else from the TX slot
         std::uint32_t tx_lkey = 0;
+        std::uint32_t parts = 1;
     };
+    // The part size of a message: STRIX_RDMA_GPU_PART_KIB, grown (in 4 KiB steps) when the message would need more than
+    // kMaxParts parts, so the parts always cover the whole message. Both ranks compute it from the same size.
+    [[nodiscard]] std::size_t part_size(std::size_t bytes) const noexcept {
+        if (setup_.part_bytes == 0 || bytes <= setup_.part_bytes) return bytes;
+        const std::size_t least = ((bytes + kMaxParts - 1) / kMaxParts + 4095) & ~std::size_t{4095};
+        return std::max(setup_.part_bytes, least);
+    }
+    [[nodiscard]] std::uint32_t part_count(std::size_t bytes) const noexcept {
+        const std::size_t part = part_size(bytes);
+        return static_cast<std::uint32_t>((bytes + part - 1) / part);
+    }
     // A caller allocation registered for direct sends, keyed by its range and HIP buffer id (a freed and reallocated
     // range gets a new id, so a stale registration is never used). Caller thread only.
     struct TxRegion {
@@ -1607,7 +1641,8 @@ private:
         std::uint32_t rx_rkey, inbox_rkey;
         std::uint64_t inbox_base;
     };
-    static constexpr std::size_t kRxFlag = 0, kTxDone = 8;  // u64 indices in the host-mapped flag page
+    static constexpr std::size_t kRxFlag = 0, kTxDone = 8, kRxParts = 16;  // u64 indices in the host-mapped flag page
+    static constexpr std::size_t kMaxParts = 127;  // the immediate's part field
 
     static void check(hipError_t e, const char* what) {
         if (e != hipSuccess) throw std::runtime_error(std::string("rdma gpu-direct: ") + what + ": " + hipGetErrorString(e));
@@ -1657,13 +1692,13 @@ private:
         }
     }
     void setup_queue_pair() {
-        send_cq_ = ibv_create_cq(host_.context_, 1024, nullptr, nullptr, 0);
-        recv_cq_ = ibv_create_cq(host_.context_, 1024, nullptr, nullptr, 0);
+        send_cq_ = ibv_create_cq(host_.context_, 2048, nullptr, nullptr, 0);
+        recv_cq_ = ibv_create_cq(host_.context_, 2048, nullptr, nullptr, 0);
         if (send_cq_ == nullptr || recv_cq_ == nullptr) throw std::runtime_error("rdma gpu-direct: ibv_create_cq failed");
         ibv_qp_init_attr init{};
         init.send_cq = send_cq_;
         init.recv_cq = recv_cq_;
-        init.cap = ibv_qp_cap{256, kRecvDepth, 1, 1, 128};
+        init.cap = ibv_qp_cap{1024, kRecvDepth, 1, 1, 128};  // up to depth x kMaxParts writes in flight
         init.qp_type = IBV_QPT_RC;
         qp_ = ibv_create_qp(host_.pd_, &init);
         if (qp_ == nullptr) throw std::runtime_error("rdma gpu-direct: ibv_create_qp failed");
@@ -1768,21 +1803,31 @@ private:
         post_inline(&grant, 8, peer_inbox_ + kGrantOffset, peer_inbox_rkey_);
         grant_sent_ = grant;
     }
-    void post_payload(std::uint64_t s, std::size_t bytes, std::uint64_t tx_addr, std::uint32_t tx_lkey) {
+    // The payload as `parts` writes, each with the immediate (sequence low 24 bits << 8 | last << 7 | part); only the
+    // last is signaled (its completion retires the others) and carries the sequence as wr_id.
+    void post_payload(std::uint64_t s, std::size_t bytes, std::uint64_t tx_addr, std::uint32_t tx_lkey, std::uint32_t parts) {
         const std::size_t offset = ((s - 1) % setup_.depth) * stride_;
-        ibv_sge sge{tx_addr != 0 ? tx_addr : static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(tx_dev_ + offset)),
-                    static_cast<std::uint32_t>(bytes), tx_addr != 0 ? tx_lkey : tx_mr_->lkey};
-        ibv_send_wr wr{};
-        wr.wr_id = s;
-        wr.sg_list = &sge;
-        wr.num_sge = 1;
-        wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-        wr.send_flags = IBV_SEND_SIGNALED;
-        wr.imm_data = static_cast<std::uint32_t>(s & 0xffffffffU);
-        wr.wr.rdma.remote_addr = peer_rx_ + offset;
-        wr.wr.rdma.rkey = peer_rx_rkey_;
-        ibv_send_wr* bad = nullptr;
-        if (ibv_post_send(qp_, &wr, &bad) != 0) throw std::runtime_error("rdma gpu-direct: ibv_post_send (payload) failed");
+        const std::uint64_t source = tx_addr != 0 ? tx_addr : static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(tx_dev_ + offset));
+        const std::size_t part = parts > 1 ? part_size(bytes) : bytes;
+        for (std::uint32_t i = 0; i < parts; ++i) {
+            const std::size_t at = static_cast<std::size_t>(i) * part;
+            const bool last = i + 1 == parts;
+            ibv_sge sge{source + at, static_cast<std::uint32_t>(last ? bytes - at : part), tx_addr != 0 ? tx_lkey : tx_mr_->lkey};
+            ibv_send_wr wr{};
+            wr.wr_id = last ? s : 0;
+            wr.sg_list = &sge;
+            wr.num_sge = 1;
+            wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+            wr.send_flags = last ? IBV_SEND_SIGNALED : 0;
+            wr.imm_data = imm_of(s, i, last);
+            wr.wr.rdma.remote_addr = peer_rx_ + offset + at;
+            wr.wr.rdma.rkey = peer_rx_rkey_;
+            ibv_send_wr* bad = nullptr;
+            if (ibv_post_send(qp_, &wr, &bad) != 0) throw std::runtime_error("rdma gpu-direct: ibv_post_send (payload) failed");
+        }
+    }
+    static std::uint32_t imm_of(std::uint64_t s, std::uint32_t part, bool last) noexcept {
+        return static_cast<std::uint32_t>(((s & 0xffffffU) << 8U) | (last ? 0x80U : 0U) | (part & 0x7fU));
     }
 
     void wait_progress(std::uint64_t through) {
@@ -1806,6 +1851,7 @@ private:
         if (flags_host_ != nullptr) {
             __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
             __atomic_store_n(&flags_host_[kTxDone], ~std::uint64_t{0}, __ATOMIC_RELEASE);
+            __atomic_store_n(&flags_host_[kRxParts], ~std::uint64_t{0}, __ATOMIC_RELEASE);
         }
         if (first) {
             std::fprintf(stderr, "rdma gpu-direct: %s\n", why.c_str());
@@ -1832,10 +1878,19 @@ private:
                     if (wcs[i].status != IBV_WC_SUCCESS) throw std::runtime_error(std::string("receive completion: ") + ibv_wc_status_str(wcs[i].status));
                     post_receive();
                     const std::uint64_t expected = arrived_ + 1;
-                    if (wcs[i].imm_data != static_cast<std::uint32_t>(expected & 0xffffffffU))
-                        throw std::runtime_error("sequence mismatch: this rank expects the peer's exchange " + std::to_string(expected) +
-                                                 ", the completion carries " + std::to_string(wcs[i].imm_data));
-                    arrived_ = expected;
+                    const std::uint32_t imm = wcs[i].imm_data;
+                    if ((imm >> 8U) != static_cast<std::uint32_t>(expected & 0xffffffU) || (imm & 0x7fU) != arrived_part_)
+                        throw std::runtime_error("sequence mismatch: this rank expects part " + std::to_string(arrived_part_) +
+                                                 " of the peer's exchange " + std::to_string(expected) + ", the completion carries part " +
+                                                 std::to_string(imm & 0x7fU) + " of " + std::to_string(imm >> 8U));
+                    ++parts_arrived_;
+                    __atomic_store_n(&flags_host_[kRxParts], parts_arrived_, __ATOMIC_RELEASE);  // finish() copies it out now
+                    if ((imm & 0x80U) != 0) {
+                        arrived_ = expected;
+                        arrived_part_ = 0;
+                    } else {
+                        ++arrived_part_;
+                    }
                     did = true;
                 }
                 // Send completions: TX slots free again.
@@ -1879,7 +1934,7 @@ private:
                             const hipError_t q = hipEventQuery(producer_[(s - 1) % kEvents]);
                             if (q == hipSuccess) {
                                 post_inline(&cur.header, sizeof(Header), peer_inbox_ + ((s - 1) % setup_.depth) * sizeof(Header), peer_inbox_rkey_);
-                                post_payload(s, cur.bytes, cur.tx_addr, cur.tx_lkey);
+                                post_payload(s, cur.bytes, cur.tx_addr, cur.tx_lkey, cur.parts);
                                 posted = true;
                                 submitted = since = std::chrono::steady_clock::now();
                                 did = true;
@@ -1961,7 +2016,7 @@ private:
         tx_dev_ = rx_dev_ = nullptr;
     }
 
-    static constexpr std::uint32_t kRecvDepth = 128;
+    static constexpr std::uint32_t kRecvDepth = 640;  // >= depth x kMaxParts arrivals in flight
     RdmaTransport& host_;
     RdmaGpuDirectSetup setup_;
     std::size_t stride_ = 0, arena_bytes_ = 0;
@@ -1975,7 +2030,9 @@ private:
     std::uint64_t* flags_dev_ = nullptr;
     std::array<hipEvent_t, kEvents> producer_{}, consumer_{};
     std::array<std::size_t, kEvents> bytes_{};
-    std::array<unsigned char, kEvents> tx_from_caller_{};  // per sequence: sent from the caller's buffer (finish waits tx_done)
+    std::array<unsigned char, kEvents> tx_from_caller_{};
+    std::array<std::uint64_t, kEvents> parts_base_{};  // per sequence: parts of all earlier exchanges (caller thread)
+    std::uint64_t parts_started_ = 0;  // per sequence: sent from the caller's buffer (finish waits tx_done)
     std::vector<TxRegion> tx_regions_;
     bool tx_direct_ = envcfg::flag("STRIX_RDMA_GPU_TX_DIRECT", true);
     std::size_t tx_direct_min_ = envcfg::number<std::size_t>("STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES", 131072, 0, std::size_t{1} << 30);
@@ -1988,7 +2045,8 @@ private:
     // Caller side.
     std::atomic<std::uint64_t> started_{0}, finished_{0};
     // Progress thread.
-    std::uint64_t arrived_ = 0, tx_done_ = 0, grant_sent_ = 0, idle_passes_ = 0;
+    std::uint64_t arrived_ = 0, tx_done_ = 0, grant_sent_ = 0, idle_passes_ = 0, parts_arrived_ = 0;
+    std::uint32_t arrived_part_ = 0;
     std::atomic<std::uint64_t> published_{0};
     std::thread thread_;
     std::mutex mutex_;
@@ -2112,6 +2170,7 @@ RdmaGpuDirectSetup rdma_gpu_direct_setup_from_env() {
     RdmaGpuDirectSetup setup;
     setup.depth = envcfg::number<std::uint32_t>("STRIX_RDMA_GPU_DEPTH", setup.depth, 2, 32);
     setup.slot_bytes = envcfg::number<std::size_t>("STRIX_RDMA_GPU_SLOT_MIB", setup.slot_bytes >> 20U, 1, 1024) << 20U;
+    setup.part_bytes = envcfg::number<std::size_t>("STRIX_RDMA_GPU_PART_KIB", setup.part_bytes >> 10U, 0, 1U << 20U) << 10U;
     return setup;
 }
 
