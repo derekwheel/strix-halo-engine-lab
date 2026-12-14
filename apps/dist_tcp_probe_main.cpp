@@ -13,6 +13,10 @@
 // Every message of at least 16 bytes carries a payload stamp (the first and last 8 bytes) that both ranks
 // verify after every send/receive and exchange; a mismatch fails by name. The transport moves exactly these
 // bytes — there is no trailer above it here — so the check covers the whole message.
+// Before measuring, a one-way check of the transport contract: rank 0 sends 200 messages that rank 1 only receives
+// (more than a send queue holds, so a backend that retires its acknowledgements only behind its own writes fails
+// here), then both ranks exchange small and large messages, so each rank's sent and received counts differ (a
+// backend that matches an exchange's reply by its own send count fails here). Every message is stamped and checked.
 // Prints one JSON line per message size and gap (rank 0).
 
 #include "strix/dist/communicator.hpp"
@@ -98,6 +102,30 @@ int main(int argc, char** argv) try {
     unsigned gap_before_exchange = 0;
     if (const char* gx = ::strix::levers::raw("STRIX_PROBE_GAP_BEFORE_EXCHANGE"))
         gap_before_exchange = static_cast<unsigned>(std::stoul(gx));
+    {
+        constexpr unsigned kOneWay = 200;
+        std::vector<std::byte> one(64, std::byte{0x5a}), out_small(64, std::byte{0x5a}), in_small(64),
+            out_large(std::size_t{6} << 20U, std::byte{0x5a}), in_large(std::size_t{6} << 20U);
+        for (unsigned i = 0; i < kOneWay; ++i) {
+            const std::uint64_t stamp = (std::uint64_t{0xa1} << 56U) | i;
+            if (leader) {
+                stamp_payload(one, stamp);
+                transport->send(one);
+            } else {
+                transport->receive(one);
+                verify_payload(one, stamp, "one-way send/receive");
+            }
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            auto& out = i % 2 == 0 ? out_small : out_large;
+            auto& in = i % 2 == 0 ? in_small : in_large;
+            const std::uint64_t stamp = (std::uint64_t{0xa2} << 56U) | i;
+            stamp_payload(out, stamp);
+            transport->exchange(out, in);
+            verify_payload(in, stamp, "exchange after one-way messages");
+        }
+        if (leader) std::cout << "one-way check: " << kOneWay << " messages one way, then 8 exchanges (64 B / 6 MiB): ok\n" << std::flush;
+    }
     std::vector<std::byte> tick(64, std::byte{0x11}), tock(64);
     std::vector<unsigned> gaps{0};
     if (const char* g = ::strix::levers::raw("STRIX_PROBE_GAPS_US")) {
