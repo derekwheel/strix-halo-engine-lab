@@ -78,7 +78,8 @@ on the RDMA-capable link. `strix-dist-tcp-probe rdma-listen PORT` / `rdma-connec
 way as the other backends.
 
 - **Wire protocol**: each message is one RDMA WRITE WITH IMMEDIATE; the immediate carries the message sequence
-  in its low 31 bits and the path in its top bit (1 = the registered big slot, 0 = a window slot). The big path
+  in its low 30 bits and the path in its top two (bit 31 = the registered big slot, bit 30 = zero-copy, neither = a
+  window slot). The big path
   copies the message into a registered send slot and posts to the peer's registered receive slot; the receiver
   copies it out and answers with a one-byte SEND; the sender reuses its slot only after that acknowledgement, so
   at most one message is in flight per direction on this path. Every completion drained from the receive queue
@@ -125,25 +126,34 @@ way as the other backends.
   for the size router, beside the host transport. Each rank has a TX and an RX arena of `STRIX_RDMA_GPU_DEPTH` slots
   of `STRIX_RDMA_GPU_SLOT_MIB` MiB in device memory, registered with the NIC through dma-buf at the GPU address (the
   address the work requests use and the peer is told), and its own RC queue pair, connected over the host
-  transport. `start` waits (on the stream) until the TX slot's previous send completed, copies the caller's buffer
-  into it on the device and records an event; the progress thread waits for that event and for the peer's grant
-  (its RX slot is free), writes a 64-byte identity header inline into the peer's header ring, then the payload with
-  the sequence as immediate; when the peer's write lands it checks the header against this rank's own exchange
-  (sequence, size, plan, request, tag, layer) and publishes the RX flag, which `finish` waits on before copying the
-  slot out on the device; that copy's event frees the slot and grants the peer its next use. Integrity is RoCE's
-  per-packet ICRC and RC delivery plus the header check. Failure: an error or a deadline poisons the exchange (the
-  stream waits end, the host transport is aborted, `failure()` names the cause); a peer that dies is seen through
-  the host transport's control descriptor. Setup is collective: if either rank cannot set it up (no dma-buf export
-  or registration), both decline, and with `STRIX_RDMA_GPU_DIRECT` unset the pair keeps the host path with a
-  receipt line. `STRIX_RDMA_INJECT=gpu-decline` makes one rank's setup fail (test fault).
+  transport.
+  - `start`: a message of at least `STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES` is sent straight from the caller's buffer
+    (its allocation registered once through dma-buf, keyed by the HIP buffer id); a smaller one is copied on the
+    device into the TX slot, once the slot's previous send has completed. Either way an event marks the data ready.
+  - The progress thread waits for that event and for the peer's grant (its RX slot is free), writes a 64-byte
+    identity header inline into the peer's header ring, then the payload. A message of at least 32 KiB moves as
+    even parts (`STRIX_RDMA_GPU_PART_KIB`), each a write whose immediate carries the sequence, the part index and a
+    last-part bit; a smaller one is one write.
+  - The receiver checks each write is the part it expects next, and publishes a running part count; `finish`
+    copies each part out of the RX slot as soon as it is published, overlapping the copy-out with the rest of the
+    transfer. A message's last part is published only after its header has been checked against this rank's own
+    exchange (sequence, size, plan, request, tag, layer), so later work on the stream runs after the check. The
+    copy-out frees the slot and grants the peer its next use; with the caller's buffer as source, `finish` also
+    waits for the send to complete before later work may reuse the buffer.
+  - Integrity is RoCE's per-packet ICRC and RC delivery plus the header check. Failure: an error or a deadline
+    poisons the exchange (the stream waits end, the host transport is aborted, `failure()` names the cause); a peer
+    that dies is seen through the host transport's control descriptor. Setup is collective and checks that both
+    ranks use the same depth, slot size and part size: if either rank cannot set it up (no dma-buf export or
+    registration), both decline, and with `STRIX_RDMA_GPU_DIRECT` unset the pair keeps the host path with a
+    receipt line. `STRIX_RDMA_INJECT=gpu-decline` makes one rank's setup fail (test fault).
 
-  Measured 2026-12-13, 25G pair (`strix-dist-gpu-probe`, `STRIX_PROBE_PATH=rdma`, pair-maximum p50, 3 rounds, every
-  exchange verified word by word): 64 B 20.6 us, 20 KB 33.2, 87 KiB 66.5, 160 KB 109.3, 1 MB 401.8, 21 MB 7,621
-  (2.9 GB/s, the link's practical ceiling); the host path with zero-copy at the same sizes: 20.5, 35.5, 95.8, 151.5,
-  520.1, 11,044. After 2 ms idle: 77 / 109 / 179 us at 64 B / 20 KB / 160 KB. DS41 decode (the size router sends
-  the communicator's 64 KB-1 MB messages over GPU-direct; decode exchanges stay on the Channel): +0.7-1.0% against
-  `STRIX_RDMA_GPU_DIRECT=0`, replies identical; routing the decode exchanges themselves through the communicator
-  measured slower (-0.6 to -1.1%), so the Channel keeps them.
+  Measured 2026-12-13, 25G pair (`strix-dist-gpu-probe`, `STRIX_PROBE_PATH=rdma-gpu`, pair-maximum p50, 3 rounds,
+  every exchange verified word by word): 64 B 20.7 us, 20 KB 33.5, 87 KiB 61.2, 160 KB 93.0, 1 MB 389.6, 21 MB
+  7,336 (2.9 GB/s, the link's practical ceiling); the host path with zero-copy at the same sizes: 20.5, 35.5, 95.8,
+  151.5, 520.1, 11,044. After 2 ms idle: 76.7 / 126.5 / 181.2 us at 64 B / 20 KB / 160 KB. DS41 decode (the size
+  router sends the communicator's 64 KB-1 MB messages over GPU-direct; decode exchanges stay on the Channel):
+  +0.7-1.0% against `STRIX_RDMA_GPU_DIRECT=0`, replies identical; routing the decode exchanges themselves through
+  the communicator measured slower (-0.6 to -1.1%), so the Channel keeps them.
 - **Control channel**: the TCP connection opened first carries the queue pair exchange and the ready barrier,
   then stays open so a dead peer is noticed without waiting for an RDMA timeout.
 - **Device and GID**: chosen by address. The rank takes the local address of its control connection and looks
@@ -171,8 +181,8 @@ way as the other backends.
 | `STRIX_RDMA_DIRECT_WAIT_US` | 5 | How long a sender waits for a missing grant before taking the ordinary path (0..1000; 0: never waits). |
 | `STRIX_RDMA_GPU_DIRECT` | unset | GPU-direct beside the host transport (see above). Unset: attempted, both ranks decline together if either cannot (host path only, with a receipt line); `1`: required (a decline fails the open); `0`: off. |
 | `STRIX_RDMA_GPU_DEPTH` | 4 | GPU-direct slots per direction (2..32). Must match on both ranks; the setup checks it. |
-| `STRIX_RDMA_GPU_SLOT_MIB` | 8 | One GPU-direct slot in MiB (1..1024), the device exchange's capacity; the communicator chunks larger messages. Must match on both ranks. |
-| `STRIX_RDMA_GPU_PART_KIB` | 96 | GPU-direct pipelining: a message of at least 32 KiB is written as max(2, ceil(size / this)) even parts (4 KiB multiples, at most 127), each with its own completion; the receiver publishes a running part count, holding a message's last part back until its header check, and `finish` copies each part out as soon as it is published, overlapping the copy-out with the rest of the transfer. 0: one write per message. Measured (probe, 3 rounds, against one write per message): 87 KiB 66.9 -> 61.2 us, 160 KB 105.8 -> 93.0, 256 KB -> 132.6, 1 MB 402 -> 390, 21 MB 7,452 -> 7,336; below 32 KiB unchanged. Both ranks must match. |
+| `STRIX_RDMA_GPU_SLOT_MIB` | 8 | One GPU-direct slot in MiB (1..1024), the device exchange's capacity; the communicator chunks larger messages. Must match on both ranks; the setup checks it. |
+| `STRIX_RDMA_GPU_PART_KIB` | 96 | GPU-direct pipelining: a message of at least 32 KiB is written as max(2, ceil(size / this)) even parts (4 KiB multiples, at most 127), each with its own completion; the receiver publishes a running part count, holding a message's last part back until its header check, and `finish` copies each part out as soon as it is published, overlapping the copy-out with the rest of the transfer. 0: one write per message. Measured (probe, 3 rounds, against one write per message): 87 KiB 66.9 -> 61.2 us, 160 KB 105.8 -> 93.0, 256 KB -> 132.6, 1 MB 402 -> 390, 21 MB 7,452 -> 7,336; below 32 KiB unchanged. Must match on both ranks; the setup checks it. |
 | `STRIX_RDMA_GPU_TX_DIRECT` | 1 | GPU-direct sends a message of at least `STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES` straight from the caller's buffer (its allocation registered once through dma-buf, keyed by the HIP buffer id), without the TX-slot copy; `finish` then also waits for the send to complete before later work may reuse the buffer. 0: always the TX slot. |
 | `STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES` | 131072 | Smaller messages keep the TX-slot copy (cheaper than the lookup and the send-completion wait). |
 | `STRIX_RDMA_INLINE_BYTES` | 256 | Largest payload posted inline in the work request, which saves the NIC a DMA read (0..1024; 0 never inlines; the driver may grant less). |
@@ -180,18 +190,23 @@ way as the other backends.
 | `STRIX_RDMA_DEV` | unset | Use this RDMA device instead of the one found by address. |
 | `STRIX_RDMA_SGID_IP` | unset | Match the GID against this IPv4 address instead of the control connection's local address. |
 | `STRIX_RDMA_GID_INDEX` | unset | Use this GID index (0..255) instead of the one that matches the address. |
-| `STRIX_RDMA_INJECT` | unset | Test-only fault injection: a comma-separated list of named faults. `skip-sequence=N`: this rank never posts message N (the counter still advances), so the peer's always-on sequence check — or, for a big-path message, this rank's own waits — fails by name. Off by default; an invalid spec fails at open. |
+| `STRIX_RDMA_INJECT` | unset | Test-only fault injection: a comma-separated list of named faults. `skip-sequence=N`: this rank never posts message N (the counter still advances), so the peer's always-on sequence check — or, for a big-path message, this rank's own waits — fails by name. `gpu-decline`: this rank's GPU-direct setup fails, so both ranks decline it together. Off by default; an invalid spec fails at open. |
 
 #### Keeping the RDMA backend building
 
 The RoCE v2 backend (`src/dist_rdma.cpp`) implements `Transport` (the host path, including the opt-in zero-copy
-calls) and `DeviceExchange` (`rdma_gpu_direct`). It compiles only where rdma-core is present (the `infiniband/verbs.h`
-headers and `libibverbs`; `STRIX_USE_RDMA_TRANSPORT` defaults to `ON`); elsewhere it compiles to a stub, and the
-public CI jobs, which build neither HIP nor rdma-core, do not compile it. Things it relies on, in case a change
-touches them:
-- the virtual calls of `Transport` and `DeviceExchange`, which the RDMA classes override; wrappers such as
-  `xport::BorrowedTransport` forward the zero-copy calls (`strix-dist-transport-tests` checks the forwarding);
-- the decode Channel's slot and release rules (`slot_count()`, `note_released()`, the depth check in `tx()` /
+calls) and `DeviceExchange` (`rdma_gpu_direct`). It compiles for real where rdma-core is present (the
+`infiniband/verbs.h` headers and `libibverbs`; `STRIX_USE_RDMA_TRANSPORT` defaults to `ON`), which the HIP build job
+in CI installs; elsewhere it compiles to a stub. No test needs RDMA hardware:
+- `src/dist_rdma_protocol.hpp` holds the wire rules both ranks must compute identically, or check a peer against:
+  the immediates, the handshake and GPU-direct setup checks, GID selection, the part split and the part
+  publication order, the queue sizes, the identity header. `src/xport/zero_copy_grant.hpp` holds the decode
+  Channel's zero-copy grant. Neither includes rdma-core or HIP, and `strix-dist-rdma-protocol-tests` (a host test,
+  run by the host CI job) checks them, along with the zero-copy calls on `Transport`. A change to these rules is a
+  protocol change: both ranks must run the same build.
+- The backend overrides the virtual calls of `Transport` and `DeviceExchange`; wrappers such as
+  `xport::BorrowedTransport` forward the zero-copy calls (the same test checks the forwarding).
+- The decode Channel's slot and release rules (`slot_count()`, `note_released()`, the depth check in `tx()` /
   `send()`): the zero-copy grant and the spare slot in `src/xport/channel_impl.hip` are argued from them.
 
 With an RDMA pair at hand, one probe run covers both paths, every exchange verified word by word: on rank 0
