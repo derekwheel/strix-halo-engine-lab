@@ -615,14 +615,8 @@ struct EngineOps {
     std::function<bool(std::uint64_t, unsigned, bool, unsigned, unsigned)> turbo_prefill_policy{};
     bool select_turbo_prefill(std::uint64_t tokens, unsigned generated, bool fresh,
                               unsigned lanes = 1U, unsigned rows = 0U) const {
-        return turbo_prefill_policy && turbo_prefill_policy(tokens, generated, fresh, lanes, rows);
-    }
-    std::uint32_t prefill_turbo(std::uint32_t slot, std::span<const std::uint32_t> tokens) {
-        if (!turbo_prefill_pair)
-            throw gs::ProtocolError("control channel: TURBO prefill without pair agreement");
-        const auto& levers = strix::glm::pf::wmma_x::request_levers(true);
-        const strix::levers::RequestScope scope(levers);
-        return prefill_mtp(slot, tokens, 0, true);
+        return tokens >= rd::kPrefillMinPrompt && turbo_prefill_policy &&
+               turbo_prefill_policy(tokens, generated, fresh, lanes, rows);
     }
 
     // The CLI bootstrap: exact chunked prompt + MTP layer (or reference rows), seed for the slot's first cycle. A
@@ -820,7 +814,8 @@ struct EngineOps {
     // Import gate (I0): per component of state_bytes_upto(slot, frontier): fnv64 lo/hi, size lo/hi. Reads only.
     std::vector<std::uint32_t> state_digest(std::uint32_t slot, std::uint64_t frontier) {
         const auto b = eng.state_bytes_upto(slot, frontier);
-        const auto shard = eng.kv_shard_enabled() ? std::optional<unsigned>{control.rank} : std::nullopt;
+        std::optional<unsigned> shard;
+        if (eng.kv_shard_enabled()) shard.emplace(control.rank);
         auto comps = gs::state_digest_components(b.size(), world, frontier, shard, digest_mtp_loaded);
         if (comps.empty()) comps.push_back({"all", b.size(), false});
         std::vector<std::uint32_t> out;
@@ -1745,7 +1740,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         if (rd::ordinary_lossy_prefill(request, eff) && !strix::glm::pf::wmma_x::enabled()) {
             ops.turbo_prefill_policy = [&](std::uint64_t prompt, unsigned generated, bool fresh, unsigned lanes, unsigned rows) {
                 const auto work = rd::serve_prefill_work(ops.turbo_prefill_pair, fresh, prompt, opt.capacity,
-                                                         rows != 0U ? rows : opt.max_rows,
+                                                         rows != 0U ? std::min(rows, opt.max_rows) : opt.max_rows,
                                                          generated, rd::routed_prefill_scratch(), pair_link, promotion, lanes);
                 const bool selected = rd::select_prefill_wmma(request, eff, rd::process_env(), work);
                 rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, selected);
@@ -1876,7 +1871,15 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                                                          strix::EnvFlagMatch::exact);
             cc.draft_lookahead = cohort_draft_lookahead;
             cc.prefill_chunk = prefill_chunk;
+            // Solo-prefill parity (strix/serve/solo_prefill.hpp): a prompt read while no other lane decodes runs in the
+            // rank CLI's geometry; STRIX_SERVE_SOLO_WHOLE_PROMPT=0 restores one chunk per call for every prompt. The
+            // follower cuts its calls by the same rule, so the pair hello carries the switch (a mismatch is refused).
+            cc.solo_whole_prompt = strix::envcfg::flag("STRIX_SERVE_SOLO_WHOLE_PROMPT", true, strix::EnvFlagMatch::exact);
             cc.media = !vision_file.empty();
+            if (comm) {
+                const auto solo_whole = static_cast<std::uint8_t>(cc.solo_whole_prompt ? 1U : 0U);
+                hello.identity_hash = gs::fnv1a64(&solo_whole, sizeof solo_whole, hello.identity_hash);
+            }
             if (defer_regime != 0U && comm)
                 hello.identity_hash = gs::fnv1a64(&defer_regime, sizeof defer_regime, hello.identity_hash);
             cc.sampled_windows = ch.hello(hello, sampling_vote && cc.mtp && eff.sampled_mtp.on(),
@@ -1922,9 +1925,13 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             replica.lane_state_budget_bytes = prefix_cache_bytes;
             const bool gpu_direct = comm && comm->device_exchange();
             if (gpu_direct) replica.on_keepalive = [&ops] { ops.quiesce_idle(); };
-            std::printf("rank %u: cohort route (shared decoder) slots %u kmax %u chunk %u mtp %d packed-mtp %s\n",
+            std::printf("rank %u: cohort route (shared decoder) slots %u kmax %u chunk %u mtp %d packed-mtp %s "
+                        "solo-prefill=%s\n",
                         opt.rank, cc.slots, cc.kmax, cc.prefill_chunk, cc.mtp ? 1 : 0,
-                        g2_on && cc.batch_mtp ? "on" : "off");
+                        g2_on && cc.batch_mtp ? "on" : "off",
+                        sv::SoloPrefill{cc.prefill_chunk, cc.capacity, cc.solo_whole_prompt}.binds()
+                            ? "whole (CLI geometry while no other lane decodes; chunk only beside decoding lanes)"
+                            : "chunked (every prompt in chunks)");
             if (cc.sampled_windows)
                 std::printf("rank %u: GLM cohort sampling-v1 %s (%s)\n", opt.rank, eff.sampled_mtp.name(),
                             ops.cohort_device_sampling() ? "device candidate" : "host");
@@ -1949,13 +1956,18 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             sv::GenerationQueue queue(64);
             sv::CohortSessionHooks hooks;
             hooks.embed_rows = !vision_file.empty();
-            hooks.prepare = [&ops, enabled = cc.sampled_windows, sampler_options, chunk = cc.prefill_chunk]
+            // The call rows a prompt may run in before its regime is known: the solo (CLI) geometry when the
+            // solo-prefill policy binds, which is the geometry that can admit the WMMA identity.
+            const unsigned prepare_rows = sv::SoloPrefill{cc.prefill_chunk, cc.capacity, cc.solo_whole_prompt}.binds()
+                ? 0U : cc.prefill_chunk;
+            hooks.prepare = [&ops, enabled = cc.sampled_windows, sampler_options, prepare_rows]
                 (const sv::GenerationJob& job, sv::CohortRequest& req) {
                 // A profile-owned WMMA prompt and an exact prompt are different state identities. Until a cache
                 // identity binds that per-prompt selection, use cold execution for either side of such a reuse.
                 // The lane count is the decoder's own (one prompt prefilled alone), not the cohort's slot capacity.
                 if (strix::glm::pf::wmma_x::enabled() ||
-                    ops.select_turbo_prefill(job.prompt.size(), job.max_tokens, true, gs::kPromptPrefillLanes, chunk))
+                    ops.select_turbo_prefill(job.prompt.size(), job.max_tokens, true, gs::kPromptPrefillLanes,
+                                             prepare_rows))
                     req.reuse = req.retain = false;
                 if (job.embeds) {
                     req.reuse = req.retain = false;  // virtual handles belong to this media request only

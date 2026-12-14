@@ -20,8 +20,8 @@
 #include "strix/spec/mtp/cohort_round_draft_batch.hpp"
 #include "strix/spec/mtp/hip_mtp_prime_rows.hpp"
 #include "strix/hip_shared_expert_launcher.hpp"
-#include "strix/core/mtp_launchers.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/mtp_draft_launchers.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_ple_launcher.hpp"
 #include "strix/spec/mtp/mtp_sidecar_binding.hpp"
@@ -658,7 +658,9 @@ struct HipMtpRuntime::Impl {
         const auto work=[&](bool recording) {
             while(chain_launch_step(recording) && chain_after_step()) {}
         };
-        if(!spec::mtp_window_graph_enabled() || owner->qsa_pool()) {
+        // A paired selector owns a separate four-phase replay. Its exchange
+        // is submitted from the host once per actual proposal, never nested.
+        if(!spec::mtp_window_graph_enabled() || owner->qsa_pool() || draft->paired_selector()) {
             work(false);
             return;
         }
