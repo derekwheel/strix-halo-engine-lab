@@ -4,7 +4,8 @@
 // stays open as the control and liveness channel (QP info exchange, RTS barrier, peer-death detection).
 //
 // Wire protocol (one message = one RDMA WRITE WITH IMMEDIATE; the immediate carries the message sequence in its
-// low 31 bits and the path in its top bit — 1 = the registered big slot, 0 = a window slot):
+// low 30 bits and the path in its top two: bit 31 = the registered big slot, bit 30 = zero-copy, neither = a window
+// slot; rp::host_imm in dist_rdma_protocol.hpp):
 //   sender, big path (every send(), and an exchange message too large for the window): copy the message into its
 //             registered TX slot, post WRITE_WITH_IMM (wr_id = the sequence) on the send worker, wait the send
 //             completion;
@@ -194,7 +195,7 @@ RdmaEndpoint find_endpoint(const std::string& control_local_ip) {
 
 constexpr std::uint64_t token_wr_id = 0;  // every pre-posted receive is an interchangeable token: the opcode classifies an arrival, never the WQE's id
 constexpr std::uint32_t info_magic = 0x314d4452;  // "RDM1"
-constexpr std::uint32_t info_version = 2;  // version 2 adds the message-window fields to RdmaInfo
+constexpr std::uint32_t info_version = 3;  // 2: the message-window fields; 3: the zero-copy setting
 constexpr std::uint32_t recv_sge_bytes = 64;      // a small SGE keeps a posted receive to one ring slot
 constexpr std::uint32_t send_depth = 64;
 constexpr std::uint32_t recv_depth = 64;
@@ -222,8 +223,10 @@ struct RdmaInfo {
     std::uint32_t window_rkey;       // the peer's window key
     std::uint64_t window_slot_bytes; // one window slot; 0 when the window is disabled
     std::uint32_t window_slots;      // window slot count; 0 = disabled
+    std::uint32_t direct_enabled;    // STRIX_RDMA_DIRECT: register_direct is collective, so both ranks must agree
+    std::uint32_t pad;
 };
-static_assert(sizeof(RdmaInfo) == 96);
+static_assert(sizeof(RdmaInfo) == 104);
 
 // One job at a time, one thread: the exchange's send half (the receive half runs on the calling thread, as in
 // TcpTransport). The job publishes its exception for exchange() to rethrow after the wait.
@@ -325,6 +328,7 @@ class RdmaTransport final : public Transport {
         std::size_t rx_bytes = 0;
         ibv_mr* tx_mr = nullptr;
         ibv_mr* rx_mr = nullptr;
+        std::uint64_t last_write = 0;  // the sequence of the last write posted from tx (unregister_direct waits for it)
         std::uint64_t peer_rx = 0;
         std::uint32_t peer_rx_rkey = 0;
         std::uint64_t peer_grant_addr = 0;
@@ -345,14 +349,26 @@ public:
             fail("the RDMA window slot (" + std::to_string(window_slot_bytes_) +
                  " bytes) exceeds the RDMA slot (" + std::to_string(slot_bytes_) +
                  "): lower STRIX_RDMA_WINDOW_MIB or raise STRIX_RDMA_SLOT_MIB");
-        tx_ = allocate(slot_bytes);
-        rx_ = allocate(slot_bytes + recv_sge_bytes);  // the message slot plus the scratch tail the receive WQEs use
-        if (window_slots_ != 0) {
-            window_tx_ = allocate(static_cast<std::size_t>(window_slots_) * window_slot_bytes_);
-            window_rx_ = allocate(static_cast<std::size_t>(window_slots_) * window_slot_bytes_);
+        // The transport owns the control descriptor from here: a failed open (memlock, a handshake mismatch, a peer
+        // that went away) releases it and everything taken so far, so a caller that falls back loses nothing.
+        try {
+            tx_ = allocate(slot_bytes);
+            rx_ = allocate(slot_bytes + recv_sge_bytes);  // the message slot plus the scratch tail the receive WQEs use
+            if (window_slots_ != 0) {
+                window_tx_ = allocate(static_cast<std::size_t>(window_slots_) * window_slot_bytes_);
+                window_rx_ = allocate(static_cast<std::size_t>(window_slots_) * window_slot_bytes_);
+            }
+            open_queue_pair();
+            connect_with_peer();  // QP info over the control descriptor, RTR/RTS, receive tokens posted, barrier
+        } catch (...) {
+            teardown();
+            ::close(control_fd_);
+            std::free(tx_);
+            std::free(rx_);
+            std::free(window_tx_);
+            std::free(window_rx_);
+            throw;
         }
-        open_queue_pair();
-        connect_with_peer();  // QP info over the control descriptor, RTR/RTS, receive tokens posted, barrier
     }
     ~RdmaTransport() override {
         if (direct_sent_.load() != 0 || direct_fallback_.load() != 0 || direct_received_.load() != 0)
@@ -389,7 +405,7 @@ public:
     // three). It classifies by opcode (the queue is a FIFO: the consumed token's id says nothing about which
     // arrival it was), checks the status, re-posts one token, checks the always-on sequence against this rank's
     // own 64-bit count of peer messages, and queues the arrival. Nothing is dropped: a second message in the same
-    // CQ batch is queued like the first. The path comes from the immediate's top bit, never from the size — a
+    // CQ batch is queued like the first. The path comes from the immediate's path bits, never from the size — a
     // small send() lands in the big slot, and a window message never does.
     void on_recv_wc(const ibv_wc& wc) {
         if (wc.status != IBV_WC_SUCCESS) connection_failed("receive completion: " + wc_status_text(wc.status));
@@ -434,7 +450,7 @@ public:
             m.big_path = true;
             m.stash.resize(wc.byte_len);
             std::memcpy(m.stash.data(), rx_, wc.byte_len);  // the peer may reuse the slot as soon as this ack lands
-            post_acknowledgement(wc.imm_data);
+            post_acknowledgement();
             pending_queue_.push_back(std::move(m));
         } else {  // window path: the data stays in its slot (slot = sequence % N on the full 64-bit value)
             if (window_slots_ == 0)
@@ -490,17 +506,19 @@ public:
         take_pending(message, expected, false);
     }
 
-    // The window path's receive half: wait for message `sequence` (the one this rank just posted) on the window
-    // path, then copy it out of its slot. No acknowledgement is posted: the window's correctness rests on the
-    // slot-reuse chain (the peer posts message k+N only after N-2 of our exchanges have returned), and the
-    // always-on sequence check turns any violation into a named failure.
-    void receive_window_message(std::uint64_t sequence, std::span<std::byte> message) {
-        if (pending_queue_.empty() || pending_queue_.front().sequence != sequence)
-            wait_for(recv_cq_, recv_channel_, [this, sequence](const ibv_wc& wc) {
+    // The window path's receive half: wait for the peer's next message (numbered by this rank's count of the peer's
+    // messages, as in receive(): after a one-way send() the two ranks' send counts differ) on the window path, then
+    // copy it out of its slot. No acknowledgement is posted: the window's correctness rests on the slot-reuse chain
+    // (the peer posts message k+N only after N-2 of our exchanges have returned), and the always-on sequence check
+    // turns any violation into a named failure.
+    void receive_window_message(std::span<std::byte> message) {
+        const std::uint64_t expected = consumed_.load(std::memory_order_relaxed) + 1;
+        if (pending_queue_.empty() || pending_queue_.front().sequence != expected)
+            wait_for(recv_cq_, recv_channel_, [this, expected](const ibv_wc& wc) {
                 on_recv_wc(wc);
-                return !pending_queue_.empty() && pending_queue_.front().sequence == sequence;
+                return !pending_queue_.empty() && pending_queue_.front().sequence == expected;
             }, "receive");
-        take_pending(message, sequence, true);
+        take_pending(message, expected, true);
     }
 
     void exchange(std::span<const std::byte> out, std::span<std::byte> in) override { do_exchange(out, in, nullptr, nullptr); }
@@ -544,6 +562,7 @@ public:
             do_exchange_window(sequence, out, in, on_wire, context);
             return;
         }
+        worker_owns_send_cq_ = true;  // until the worker is joined below: only it reaps the send queue
         sender_->post([this, out, sequence] {
             post_write(sequence, out);
             wait_send_completion(sequence);
@@ -561,6 +580,7 @@ public:
             abort_pair({pair::Failure::unknown_rank, pair::FailureReason::deadline}, "RDMA send worker timed out");
             throw std::runtime_error("dist transport: RDMA send worker timed out");
         }
+        worker_owns_send_cq_ = false;
         // The worker's own failure (a slot overrun, a post error) is the root cause: with the write never posted
         // the peer receives nothing, and a bare receive timeout would hide it.
         if (std::exception_ptr worker_error = sender_->take_error()) std::rethrow_exception(worker_error);
@@ -608,7 +628,7 @@ public:
             ++window_posted_;
             reap_send_completions();                   // lazy, non-blocking reap
             if (on_wire != nullptr) on_wire(context);  // runs while the bytes are on the wire (after the TX copy)
-            receive_window_message(sequence, in);      // no ack: the window replaces the ack leg
+            receive_window_message(in);                // no ack: the window replaces the ack leg
         } catch (...) {
             error = std::current_exception();
             abort("RDMA window exchange failed");  // the peer may be waiting: end it at once, root cause below
@@ -665,7 +685,8 @@ public:
                              r.tx_mr ? "ok" : "failed", static_cast<void*>(rx.data()), rx.size(), r.rx_mr ? "ok" : "failed");
             std::fprintf(stderr, "rdma: zero-copy region declined (%s; this rank %s, peer %s)\n",
                          !direct_enabled_ ? "STRIX_RDMA_DIRECT=0" : slot < 0 ? "no free region" :
-                         inline_limit_ < 8 ? "no inline grant" : !ok ? "registration failed" :
+                         inline_limit_ < 8 ? "no inline grant" : tx.empty() || rx.empty() ? "the caller declined" :
+                         !ok ? "registration failed" :
                          peer.ok != 1U ? "the peer declined" : "the peer's regions differ",
                          ok ? "ready" : "not ready", peer.ok == 1U ? "ready" : "not ready");
             return -1;
@@ -688,6 +709,19 @@ public:
         if (id < 0 || id >= kDirectRegions) return;
         auto& r = direct_[static_cast<std::size_t>(id)];
         if (!r.active) return;
+        // A caller that orders its own reuse (reuse_ordered) did not wait for its last write's send completion: the
+        // NIC may still be reading tx (or resending it). Deregistering under it would fail that write and the queue
+        // pair with it, so wait for it first, unless the transport has already failed.
+        if (!aborted_.load() && reaped_through_.load(std::memory_order_relaxed) < r.last_write) {
+            try {
+                (void)wait_for(send_cq_, send_channel_, [this, last = r.last_write](const ibv_wc& wc) {
+                    reap_wc(wc);
+                    return reaped_through_.load(std::memory_order_relaxed) >= last;
+                }, "unregister_direct");
+            } catch (...) {
+                // A failed transport sends nothing more; the region can go.
+            }
+        }
         if (r.tx_mr) (void)ibv_dereg_mr(r.tx_mr);
         if (r.rx_mr) (void)ibv_dereg_mr(r.rx_mr);
         r = DirectRegion{};
@@ -739,6 +773,7 @@ public:
             if (injected_skip_ == 0 || seq != injected_skip_)
                 post_write(seq, out.data(), out.size(), r.peer_rx + offset, r.peer_rx_rkey, r.tx_mr->lkey,
                            rp::host_imm(seq, rp::HostPath::direct));
+            r.last_write = seq;
             ++direct_sent_;
             receive(in);  // the peer's message, on whichever path the peer took
             // 3. The NIC reads the caller's `out` until this write completes: wait for it before returning, unless the
@@ -940,13 +975,15 @@ private:
         mine.window_rkey = window_rx_mr_ != nullptr ? window_rx_mr_->rkey : 0;
         mine.window_slot_bytes = window_slot_bytes_;
         mine.window_slots = window_slots_;
+        mine.direct_enabled = direct_enabled_ ? 1U : 0U;
         RdmaInfo theirs{};
         write_all(&mine, sizeof(mine));
         read_all(&theirs, sizeof(theirs));
         if (theirs.magic != info_magic) fail("the peer is not an RDMA rank");
         const std::string mismatch =
-            rp::host_config_mismatch(rp::HostConfig{info_version, slot_bytes_, window_slots_, window_slot_bytes_},
-                                     rp::HostConfig{theirs.version, theirs.slot_bytes, theirs.window_slots, theirs.window_slot_bytes});
+            rp::host_config_mismatch(rp::HostConfig{info_version, slot_bytes_, window_slots_, window_slot_bytes_, direct_enabled_ ? 1U : 0U},
+                                     rp::HostConfig{theirs.version, theirs.slot_bytes, theirs.window_slots, theirs.window_slot_bytes,
+                                                    theirs.direct_enabled});
         if (!mismatch.empty()) fail(mismatch);
         peer_rx_base_ = theirs.rx_base;
         peer_rx_rkey_ = theirs.rx_rkey;
@@ -1077,7 +1114,7 @@ private:
 
     // One posted write: the data at `source` (a registered buffer — or, for an inline write, any readable memory:
     // the driver copies it into the WQE at post time), to the peer's `remote_addr` under `remote_rkey`, carrying
-    // `imm` (the sequence in the low 31 bits, the path in the top bit). Signaled: the window's reuse guard needs
+    // `imm` (rp::host_imm: the sequence in the low 30 bits, the path in the top two). Signaled: the window's reuse guard needs
     // the completion of every window write.
     void post_write(std::uint64_t sequence, const void* source, std::size_t bytes, std::uint64_t remote_addr,
                     std::uint32_t remote_rkey, std::uint32_t lkey, std::uint32_t imm) {
@@ -1117,18 +1154,29 @@ private:
                    rp::host_imm(sequence, rp::HostPath::big));
     }
 
-    void post_acknowledgement(std::uint32_t acknowledged_sequence) {
+    // The one-byte acknowledgement of a big-path message. Unsignaled, except one in kAckSignalEvery: an unsignaled
+    // WQE leaves the send queue only behind a later signaled one, and a rank that only receives (one-way send()s
+    // from the peer) posts no write, so without these its send queue fills at send_depth acknowledgements. wr_id 0
+    // is never a write's sequence: reap_wc and the send-completion waits pass over it. The send queue is reaped here
+    // unless the send worker owns it (a big-path exchange in flight, whose own waits reap it).
+    void post_acknowledgement() {
         ibv_sge sge{static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(tx_)), 1, tx_mr_->lkey};
         ibv_send_wr wr{};
-        wr.wr_id = acknowledged_sequence;
+        wr.wr_id = 0;
         wr.sg_list = &sge;
         wr.num_sge = 1;
-        wr.opcode = IBV_WR_SEND;  // unsignaled: the next write's completion retires it
-        if (inline_limit_ >= 1) wr.send_flags = IBV_SEND_INLINE;  // one byte: carried in the WQE
+        wr.opcode = IBV_WR_SEND;
+        const bool signal = ++acks_since_signal_ >= kAckSignalEvery;
+        if (signal) acks_since_signal_ = 0;
+        wr.send_flags = (inline_limit_ >= 1 ? static_cast<unsigned>(IBV_SEND_INLINE) : 0U) |
+                        (signal ? static_cast<unsigned>(IBV_SEND_SIGNALED) : 0U);
         ibv_send_wr* bad = nullptr;
-        std::lock_guard<std::mutex> lock(qp_mutex_);
-        const int rc = ibv_post_send(qp_, &wr, &bad);
-        if (rc != 0) connection_failed("ibv_post_send (acknowledge) failed");
+        {
+            std::lock_guard<std::mutex> lock(qp_mutex_);
+            const int rc = ibv_post_send(qp_, &wr, &bad);
+            if (rc != 0) connection_failed("ibv_post_send (acknowledge) failed");
+        }
+        if (!worker_owns_send_cq_) reap_send_completions();
     }
 
     // One wait loop for every blocking wait: wait for a completion on `cq`, and keep watching the control descriptor
@@ -1216,8 +1264,12 @@ private:
         }
         if (revents & (POLLERR | POLLHUP | POLLNVAL)) connection_failed("the peer closed the control channel");
         if (revents & POLLIN) {
+            // Non-blocking: the calling thread's waits and the GPU-direct progress thread may both have seen POLLIN,
+            // and the one that finds the descriptor drained must not block in the read.
             char probe[16];
-            if (::read(control_fd_, probe, sizeof(probe)) <= 0) connection_failed("the peer closed the control channel");
+            const ssize_t n = ::recv(control_fd_, probe, sizeof(probe), MSG_DONTWAIT);
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+                connection_failed("the peer closed the control channel");
         }
     }
 
@@ -1245,10 +1297,12 @@ private:
     }
 
     void wait_send_completion(std::uint64_t sequence) {
-        // reap_wc checks every completion's status; the wait ends at this write's own completion.
+        // reap_wc checks every completion's status and folds each write's sequence into reaped_through_ (writes
+        // complete in post order); the wait ends once this write's completion is in, whoever reaped it.
+        if (reaped_through_.load(std::memory_order_relaxed) >= sequence) return;
         (void)wait_for(send_cq_, send_channel_, [this, sequence](const ibv_wc& candidate) {
             reap_wc(candidate);
-            return candidate.wr_id == sequence;  // every write is signaled; an ack retires with the next write
+            return reaped_through_.load(std::memory_order_relaxed) >= sequence;
         }, "wait_send_completion");
     }
 
@@ -1368,6 +1422,10 @@ private:
     std::atomic<std::uint64_t> consumed_{0};  // the count handed to callers (receive()/receive_window_message())
     std::atomic<std::uint32_t> queued_{0};    // pending_queue_.size(), mirrored for state()
     std::unique_ptr<Sender> sender_ = std::make_unique<Sender>();
+    // Calling thread only: set while the send worker runs a big-path write (it reaps the send queue then).
+    bool worker_owns_send_cq_ = false;
+    static constexpr std::uint32_t kAckSignalEvery = send_depth / 4;
+    std::uint32_t acks_since_signal_ = 0;  // receive dispatcher (calling thread)
     // Zero-copy registered regions (register_direct). Touched by the caller of exchange_direct/register_direct
     // (one thread at a time, as every exchange), the dispatcher (direct_active, in_direct_rx) and teardown.
     static constexpr int kDirectRegions = 8;
@@ -1471,8 +1529,10 @@ public:
             throw std::invalid_argument("rdma gpu-direct: exchange of " + std::to_string(bytes) + " bytes (capacity " +
                                         std::to_string(setup_.slot_bytes) + ", both directions)");
         const std::uint64_t s = ++started_;
-        // The event ring: the host may enqueue ahead of the device, but not by more than kEvents exchanges.
-        if (s > kEvents) wait_progress(s - kEvents);
+        // The event ring: the host may enqueue ahead of the device, but not by more than kEvents exchanges. Entry
+        // (s - 1) % kEvents is reused only once exchange s - kEvents has retired (its copy-out done on the device and
+        // its slot granted back): its events and bookkeeping are no longer read.
+        if (s > kEvents) wait_retired(s - kEvents);
         Job job{s, bytes, Header{rp::kGpuHeaderMagic, s, bytes, identity.plan, identity.request, identity.tag, identity.layer, {0, 0}}};
         // Send straight from the caller's buffer when its allocation is registered (or registrable): no TX-slot copy.
         // The NIC reads it once the producer event says it is complete; finish() keeps the stream from reusing it
@@ -1571,12 +1631,16 @@ private:
         if (hipPointerGetAttribute(&id, HIP_POINTER_ATTRIBUTE_BUFFER_ID, ptr) != hipSuccess) return nullptr;
         const auto b = reinterpret_cast<std::uintptr_t>(base);
         if (reinterpret_cast<std::uintptr_t>(local) + bytes > b + size) return nullptr;
-        TxRegion* found = nullptr;
         for (auto& r : tx_regions_)
-            if (r.base == b && r.size == size) { found = &r; break; }
-        if (found != nullptr && found->id == id) return found->failed ? nullptr : found;
-        if (found == nullptr) found = &tx_regions_.emplace_back();
-        if (found->mr != nullptr) (void)ibv_dereg_mr(found->mr);  // the range was reallocated: its earlier sends are done
+            if (r.base == b && r.size == size && r.id == id) return r.failed ? nullptr : &r;
+        // A new allocation: any registration overlapping it belongs to a freed buffer (its sends are done: finish()
+        // kept its stream behind them). Release it, so the freed pages are not kept pinned and the cache stays bounded.
+        std::erase_if(tx_regions_, [&](TxRegion& r) {
+            if (r.base >= b + size || b >= r.base + r.size) return false;
+            if (r.mr != nullptr) (void)ibv_dereg_mr(r.mr);
+            return true;
+        });
+        TxRegion* found = &tx_regions_.emplace_back();
         *found = TxRegion{b, size, id, nullptr, true};
         int fd = -1;
         if (hipMemGetHandleForAddressRange(&fd, base, size, hipMemRangeHandleTypeDmaBufFd, 0) != hipSuccess) return nullptr;
@@ -1780,11 +1844,11 @@ private:
         }
     }
 
-    void wait_progress(std::uint64_t through) {
+    void wait_retired(std::uint64_t through) {
         std::unique_lock lock(mutex_);
         const auto deadline = std::chrono::steady_clock::now() + setup_.timeout;
         const bool reached = cv_.wait_until(lock, deadline, [&] {
-            return published_.load(std::memory_order_acquire) >= through || failed_.load(std::memory_order_acquire);
+            return retired_.load(std::memory_order_acquire) >= through || failed_.load(std::memory_order_acquire);
         });
         if (!reached)
             throw std::runtime_error("rdma gpu-direct: the host ran " + std::to_string(kEvents) + " exchanges ahead of the device");
@@ -1866,6 +1930,8 @@ private:
                         if (q == hipErrorNotReady) break;
                         if (q != hipSuccess) throw std::runtime_error(std::string("consumer event: ") + hipGetErrorString(q));
                         consumers_.pop_front();
+                        retired_.store(c, std::memory_order_release);
+                        cv_.notify_all();  // wait_retired()
                         if (c + setup_.depth > grant_sent_) post_grant(c + setup_.depth);
                         did = true;
                     }
@@ -2009,6 +2075,7 @@ private:
         }
     }
     std::atomic<std::uint64_t> published_{0};
+    std::atomic<std::uint64_t> retired_{0};  // the last exchange whose copy-out completed (its ring entry is free)
     std::thread thread_;
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -2027,7 +2094,8 @@ private:
 // STRIX_RDMA_SLOT_MIB: the registered message window, which must hold the largest single message (default 256 MiB).
 // A larger message fails at send with an error naming this setting.
 std::size_t slot_bytes_from_env() {
-    const auto mib = envcfg::number<std::size_t>("STRIX_RDMA_SLOT_MIB", default_slot_bytes >> 20U, 1, 1024UL * 1024UL);
+    // At most 2 GiB: one message is one work request, whose length is 32-bit and capped at 2 GiB by the NICs.
+    const auto mib = envcfg::number<std::size_t>("STRIX_RDMA_SLOT_MIB", default_slot_bytes >> 20U, 1, 2048);
     return mib * 1024UL * 1024UL;
 }
 
@@ -2077,10 +2145,19 @@ std::unique_ptr<Transport> rdma_listen(std::uint16_t port, std::chrono::millisec
         local_ip = text;
     }
 
-    const WindowConfig window = window_from_env();
-    auto transport = std::make_unique<RdmaTransport>(fd, timeout, find_endpoint(local_ip), slot_bytes_from_env(),
-                                                     window.slots, window.slot_bytes);
-    return transport;
+    // Until the transport takes it, the descriptor is ours to close on a failure.
+    WindowConfig window{};
+    RdmaEndpoint endpoint;
+    std::size_t slot_bytes = 0;
+    try {
+        window = window_from_env();
+        endpoint = find_endpoint(local_ip);
+        slot_bytes = slot_bytes_from_env();
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+    return std::make_unique<RdmaTransport>(fd, timeout, std::move(endpoint), slot_bytes, window.slots, window.slot_bytes);
 }
 
 std::unique_ptr<Transport> rdma_connect(const std::string& host, std::uint16_t port, std::chrono::milliseconds timeout) {
@@ -2113,10 +2190,19 @@ std::unique_ptr<Transport> rdma_connect(const std::string& host, std::uint16_t p
         local_ip = text;
     }
 
-    const WindowConfig window = window_from_env();
-    auto transport = std::make_unique<RdmaTransport>(fd, timeout, find_endpoint(local_ip), slot_bytes_from_env(),
-                                                     window.slots, window.slot_bytes);
-    return transport;
+    // Until the transport takes it, the descriptor is ours to close on a failure.
+    WindowConfig window{};
+    RdmaEndpoint endpoint;
+    std::size_t slot_bytes = 0;
+    try {
+        window = window_from_env();
+        endpoint = find_endpoint(local_ip);
+        slot_bytes = slot_bytes_from_env();
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+    return std::make_unique<RdmaTransport>(fd, timeout, std::move(endpoint), slot_bytes, window.slots, window.slot_bytes);
 }
 
 std::unique_ptr<DeviceExchange> rdma_gpu_direct(Transport& host, RdmaGpuDirectSetup setup, std::string* receipt) {
@@ -2151,7 +2237,6 @@ RdmaGpuDirectSetup rdma_gpu_direct_setup_from_env() {
 #include "strix/dist/transport.hpp"
 
 namespace strix::dist {
-namespace rp = rdma_protocol;  // the wire rules, tested without hardware (tests/dist_rdma_protocol_tests.cpp)
 namespace {
 [[noreturn]] void unavailable() {
     throw std::invalid_argument("this build has no RDMA transport: it needs Linux, the rdma-core headers and libibverbs at "

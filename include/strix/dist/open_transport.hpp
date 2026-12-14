@@ -35,11 +35,12 @@ inline OpenedTransport open_transport(const std::string& spec, const OpenTranspo
         result.host = parsed.kind == TransportKind::rdma_listen ? rdma_listen(parsed.port, options.usb.timeout)
                                                                 : rdma_connect(parsed.host, parsed.port, options.usb.timeout);
         // GPU-direct exchanges beside the host transport, for the size router (both ranks, same setting).
-        // STRIX_RDMA_GPU_DIRECT unset: attempted, and a pair that cannot (both ranks decline together) keeps the host
-        // path with a receipt line; =1: required (a decline fails the open); =0: off.
+        // STRIX_RDMA_GPU_DIRECT unset or empty: attempted, and a pair that cannot (both ranks decline together) keeps
+        // the host path with a receipt line; "0": off; any other value (1): required (a decline fails the open).
         const char* want = envcfg::text("STRIX_RDMA_GPU_DIRECT");
-        const bool required = want != nullptr && std::string(want) == "1";
-        if (want == nullptr || *want == '\0' || required) {
+        const bool set = want != nullptr && *want != '\0';
+        const bool required = set && envcfg::parse_flag(want, true);
+        if (!set || required) {
             std::string direct_receipt;
             try {
                 result.direct = rdma_gpu_direct(*result.host, rdma_gpu_direct_setup_from_env(), &direct_receipt);

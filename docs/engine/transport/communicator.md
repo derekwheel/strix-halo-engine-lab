@@ -111,7 +111,8 @@ way as the other backends.
   - the communicator's host path (`send_host_` / `receive_host_`): registered at the first host-path exchange;
     the grant is the exchange's own number (the receive buffer is free then), and the sender waits for its own send
     completion before returning (one send buffer, rewritten by every exchange);
-  - the DS41 decode Channel (`ChannelOptions::zero_copy`; `STRIX_DS41_PF_XPORT_DIRECT=0` declines): the grant is
+  - the DS41 decode Channel (`ChannelOptions::zero_copy`; `STRIX_DS41_PF_XPORT_DIRECT=0` on either rank declines,
+    and both ranks then decline together, inside the same collective registration): the grant is
     `max(s, released + slots)`, where `released` is the last receive slot whose consumers retired on the channel
     stream before this publication; the channel keeps one spare physical slot, so the GPU refills a send slot only
     after the next receive flag, which proves the peer received it, and the sender does not wait for its send
@@ -172,14 +173,14 @@ way as the other backends.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `STRIX_RDMA_SLOT_MIB` | 256 | Size of each registered message slot in MiB (1..1048576). It must hold the largest single message; a larger one fails at send naming this setting. Both slots are pinned for the life of the transport. |
+| `STRIX_RDMA_SLOT_MIB` | 256 | Size of each registered message slot in MiB (1..2048: one message is one work request, at most 2 GiB). It must hold the largest single message; a larger one fails at send naming this setting. Both slots are pinned for the life of the transport. |
 | `STRIX_RDMA_WINDOW_MIB` | 4 | One message-window slot in MiB (0..256; 0 disables the window: every message then takes the registered-slot path exactly as version 1). Must be at most `STRIX_RDMA_SLOT_MIB` and match on both ranks; the handshake checks it. |
 | `STRIX_RDMA_WINDOW_SLOTS` | 4 | Message-window slots per direction (2..16; no power-of-two requirement — the receiver keeps its own 64-bit sequence and checks the immediate against it). Must match on both ranks; the handshake checks it. |
 | `STRIX_RDMA_SPIN_US` | 10 | Microseconds a wait polls the completion queue before blocking on completion events (0..1000000; 0 blocks at once). A longer spin keeps one core per rank busy during every wait that outlasts it. Measured 2026-12-13 (DS41 decode A/B, 25G pair): 300-1000 saves ~4-5 us per 20 KB+ exchange at the transport (probe p50, -15% at 20 KB) but converts to only ~+0.5-0.8% engine decode, at ~+9% engine CPU over the study; output token-identical in every arm. |
-| `STRIX_RDMA_DIRECT` | 1 | Zero-copy registered regions (see above). 0: no region is registered and every message takes the window or big path, exactly as before. |
+| `STRIX_RDMA_DIRECT` | 1 | Zero-copy registered regions (see above). 0: no region is registered and every message takes the window or big path, exactly as before. Must match on both ranks (registration is collective); the handshake checks it. |
 | `STRIX_RDMA_DIRECT_MIN_BYTES` | 32768 | Smaller messages keep the ordinary path on both ranks (little copy to save; the grant costs a work request). |
 | `STRIX_RDMA_DIRECT_WAIT_US` | 5 | How long a sender waits for a missing grant before taking the ordinary path (0..1000; 0: never waits). |
-| `STRIX_RDMA_GPU_DIRECT` | unset | GPU-direct beside the host transport (see above). Unset: attempted, both ranks decline together if either cannot (host path only, with a receipt line); `1`: required (a decline fails the open); `0`: off. |
+| `STRIX_RDMA_GPU_DIRECT` | unset | GPU-direct beside the host transport (see above). Unset: attempted, both ranks decline together if either cannot (host path only, with a receipt line); `0`: off; any other value (`1`): required (a decline fails the open). |
 | `STRIX_RDMA_GPU_DEPTH` | 4 | GPU-direct slots per direction (2..32). Must match on both ranks; the setup checks it. |
 | `STRIX_RDMA_GPU_SLOT_MIB` | 8 | One GPU-direct slot in MiB (1..1024), the device exchange's capacity; the communicator chunks larger messages. Must match on both ranks; the setup checks it. |
 | `STRIX_RDMA_GPU_PART_KIB` | 96 | GPU-direct pipelining: a message of at least 32 KiB is written as max(2, ceil(size / this)) even parts (4 KiB multiples, at most 127), each with its own completion; the receiver publishes a running part count, holding a message's last part back until its header check, and `finish` copies each part out as soon as it is published, overlapping the copy-out with the rest of the transfer. 0: one write per message. Measured (probe, 3 rounds, against one write per message): 87 KiB 66.9 -> 61.2 us, 160 KB 105.8 -> 93.0, 256 KB -> 132.6, 1 MB 402 -> 390, 21 MB 7,452 -> 7,336; below 32 KiB unchanged. Must match on both ranks; the setup checks it. |
@@ -209,7 +210,9 @@ in CI installs; elsewhere it compiles to a stub. No test needs RDMA hardware:
 - The decode Channel's slot and release rules (`slot_count()`, `note_released()`, the depth check in `tx()` /
   `send()`): the zero-copy grant and the spare slot in `src/xport/channel_impl.hip` are argued from them.
 
-With an RDMA pair at hand, one probe run covers both paths, every exchange verified word by word: on rank 0
+With an RDMA pair at hand, `strix-dist-tcp-probe rdma-listen PORT` / `rdma-connect HOST PORT` starts with a one-way
+check of the transport contract (200 messages one way, then exchanges, so the ranks' send counts differ), and one
+`strix-dist-gpu-probe` run covers both paths, every exchange verified word by word: on rank 0
 `STRIX_PROBE_PATH=rdma STRIX_PROBE_RENDEZVOUS=<rank 0 address>:<port> strix-dist-gpu-probe 0`, then the same with
 `1` on rank 1. Rank 0 prints an `rdma-host` and a `gpu-direct` line per size and each rank's transport state with
 its zero-copy counts.

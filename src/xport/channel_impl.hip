@@ -283,9 +283,12 @@ void Channel<Traits>::init() {
     stride_ = (options_.capacity + sizeof(Trailer) + 4095) & ~std::size_t{4095};
     // Zero-copy: on a direct-capable transport, for a channel that allows it (ChannelOptions::zero_copy; <ENV>DIRECT=0
     // declines), the host-coherent slots come from pages the NIC can pin, with one spare slot (see ChannelOptions).
-    direct_slots_ = options_.zero_copy && transport_->direct_capable() && options_.tx_memory == Memory::host_coherent &&
-                    options_.rx_memory == Memory::host_coherent &&
-                    env_u64((std::string(Traits::kEnvironment) + "DIRECT").c_str(), 1U, 1U) != 0;
+    // register_direct is collective: both ranks take part whenever the transport and the channel allow zero-copy
+    // (the same on both: the transport's handshake checks its own setting), and a rank whose <ENV>DIRECT=0 declines
+    // inside it, so both decline together instead of one rank waiting in an exchange the other never joins.
+    const bool direct_collective = options_.zero_copy && transport_->direct_capable() &&
+                                   options_.tx_memory == Memory::host_coherent && options_.rx_memory == Memory::host_coherent;
+    direct_slots_ = direct_collective && env_u64((std::string(Traits::kEnvironment) + "DIRECT").c_str(), 1U, 1U) != 0;
     slots_ = options_.depth + (direct_slots_ ? 1U : 0U);
     const std::size_t total = stride_ * slots_;
     const unsigned flags = hipHostMallocMapped | hipHostMallocCoherent;
@@ -338,6 +341,8 @@ void Channel<Traits>::init() {
     // Collective (both ranks construct the pair's channel at the same point), before the progress thread exists.
     if (direct_slots_)
         direct_id_ = transport_->register_direct(std::span<const std::byte>(tx_host_, total), std::span<std::byte>(rx_host_, total));
+    else if (direct_collective)
+        (void)transport_->register_direct({}, {});  // this rank declines; the peer learns it in the same exchange
     thread_ = std::thread([this] { run(); });
     if (options_.progress_cpu >= 0) dist::pin_worker(thread_, options_.progress_cpu);
     } catch (...) {

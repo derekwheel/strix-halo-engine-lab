@@ -3,7 +3,7 @@
 //  - device and GID selection: an IPv4 address as its RoCE v2 GID, the sysfs GID text, and the choice of entry
 //    (RoCE v2 only; a forced index; no match);
 //  - the host transport's immediate: sequence and path round-trip, and the always-on sequence check modulo 2^30;
-//  - the handshake: every setting both ranks must share fails at open by name when they differ;
+//  - the handshake: every setting both ranks must share (zero-copy included) fails at open by name when they differ;
 //  - GPU-direct pipelining: the parts cover every message exactly, in 4 KiB multiples, within the immediate's part
 //    field; the part immediates round-trip; a message's last part stays unpublished until its header check; queue
 //    sizes cover every granted slot's parts; the identity header and the setup check;
@@ -87,7 +87,7 @@ void test_host_immediate() {
 }
 
 void test_host_handshake() {
-    const rp::HostConfig mine{2, 256U << 20U, 4, 4U << 20U};
+    const rp::HostConfig mine{3, 256U << 20U, 4, 4U << 20U, 1};
     expect(rp::host_config_mismatch(mine, mine).empty(), "identical settings connect");
     auto theirs = mine;
     theirs.version = 1;
@@ -102,6 +102,10 @@ void test_host_handshake() {
     theirs = mine;
     theirs.window_slots = 8;
     expect(mentions(rp::host_config_mismatch(mine, theirs), "STRIX_RDMA_WINDOW_SLOTS"), "a window slot-count mismatch names its setting");
+    theirs = mine;
+    theirs.direct = 0;
+    expect(mentions(rp::host_config_mismatch(mine, theirs), "STRIX_RDMA_DIRECT"),
+           "a zero-copy mismatch names its setting (register_direct is collective: one rank alone would hang)");
     theirs = mine;
     theirs.window_slot_bytes = 8U << 20U;
     expect(mentions(rp::host_config_mismatch(mine, theirs), "STRIX_RDMA_WINDOW_MIB"), "a window slot-size mismatch names its setting");

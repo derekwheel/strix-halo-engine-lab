@@ -114,6 +114,7 @@ struct HostConfig {
     std::uint64_t slot_bytes = 0;         // STRIX_RDMA_SLOT_MIB
     std::uint32_t window_slots = 0;       // STRIX_RDMA_WINDOW_SLOTS; 0 = window disabled (STRIX_RDMA_WINDOW_MIB=0)
     std::uint64_t window_slot_bytes = 0;  // STRIX_RDMA_WINDOW_MIB
+    std::uint32_t direct = 0;             // STRIX_RDMA_DIRECT (register_direct is collective)
 };
 
 // Empty when the two ranks can talk, else why not, naming the setting to align.
@@ -133,6 +134,9 @@ inline std::string host_config_mismatch(const HostConfig& mine, const HostConfig
     if (mine.window_slots != 0 && theirs.window_slot_bytes != mine.window_slot_bytes)
         return "RDMA window slot-size mismatch: this rank " + n(mine.window_slot_bytes) + ", the peer " +
                n(theirs.window_slot_bytes) + "; STRIX_RDMA_WINDOW_MIB must match on both ranks";
+    if (theirs.direct != mine.direct)
+        return std::string("RDMA zero-copy setting mismatch: this rank ") + (mine.direct ? "on" : "off") + ", the peer " +
+               (theirs.direct ? "on" : "off") + "; STRIX_RDMA_DIRECT must match on both ranks";
     return {};
 }
 
