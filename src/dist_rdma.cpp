@@ -1553,8 +1553,8 @@ public:
         const std::uint32_t parts = part_count(bytes);
         auto* const slot = rx_dev_ + ((s - 1) % setup_.depth) * stride_;
         if (parts > 1) {
-            // Each part is copied out as soon as it lands, while the later parts are still on the wire; the final wait
-            // on the header-checked flag keeps later work behind the identity check.
+            // Each part is copied out as soon as it lands, while the later parts are still on the wire. The progress
+            // thread publishes a message's last part only after its header check, so later work stays behind it.
             const std::uint64_t base = parts_base_[(s - 1) % kEvents];
             for (std::uint32_t i = 0; i < parts; ++i) {
                 const std::size_t part = part_size(bytes), at = static_cast<std::size_t>(i) * part;
@@ -1563,7 +1563,7 @@ public:
                     check(hipMemcpyAsync(static_cast<std::byte*>(remote) + at, slot + at, std::min(part, bytes - at),
                                          hipMemcpyDeviceToDevice, stream), "consumer part copy");
             }
-            check(hipStreamWaitValue64(stream, flags_dev_ + kRxFlag, s, hipStreamWaitValueGte, ~std::uint64_t{0}), "RX wait");
+            // No separate wait for the header check: the last part is published only once the check has passed.
         } else {
             check(hipStreamWaitValue64(stream, flags_dev_ + kRxFlag, s, hipStreamWaitValueGte, ~std::uint64_t{0}), "RX wait");
             if (remote != nullptr)
@@ -1589,12 +1589,14 @@ private:
         std::uint32_t tx_lkey = 0;
         std::uint32_t parts = 1;
     };
-    // The part size of a message: STRIX_RDMA_GPU_PART_KIB, grown (in 4 KiB steps) when the message would need more than
-    // kMaxParts parts, so the parts always cover the whole message. Both ranks compute it from the same size.
+    // The part size of a message: messages of at least kMinSplit move as max(2, ceil(bytes / STRIX_RDMA_GPU_PART_KIB))
+    // even parts (rounded up to 4 KiB, at most kMaxParts): measured, fewer even parts beat many small ones, and two
+    // beat one (the copy-out of the first overlaps the second). Both ranks compute it from the same size.
     [[nodiscard]] std::size_t part_size(std::size_t bytes) const noexcept {
-        if (setup_.part_bytes == 0 || bytes <= setup_.part_bytes) return bytes;
-        const std::size_t least = ((bytes + kMaxParts - 1) / kMaxParts + 4095) & ~std::size_t{4095};
-        return std::max(setup_.part_bytes, least);
+        if (setup_.part_bytes == 0 || bytes < kMinSplit) return bytes;
+        std::size_t parts = std::max<std::size_t>(2, (bytes + setup_.part_bytes - 1) / setup_.part_bytes);
+        parts = std::min(parts, kMaxParts);
+        return ((bytes + parts - 1) / parts + 4095) & ~std::size_t{4095};
     }
     [[nodiscard]] std::uint32_t part_count(std::size_t bytes) const noexcept {
         const std::size_t part = part_size(bytes);
@@ -1643,6 +1645,7 @@ private:
     };
     static constexpr std::size_t kRxFlag = 0, kTxDone = 8, kRxParts = 16;  // u64 indices in the host-mapped flag page
     static constexpr std::size_t kMaxParts = 127;  // the immediate's part field
+    static constexpr std::size_t kMinSplit = std::size_t{32} << 10U;  // smaller messages: one write
 
     static void check(hipError_t e, const char* what) {
         if (e != hipSuccess) throw std::runtime_error(std::string("rdma gpu-direct: ") + what + ": " + hipGetErrorString(e));
@@ -1884,13 +1887,14 @@ private:
                                                  " of the peer's exchange " + std::to_string(expected) + ", the completion carries part " +
                                                  std::to_string(imm & 0x7fU) + " of " + std::to_string(imm >> 8U));
                     ++parts_arrived_;
-                    __atomic_store_n(&flags_host_[kRxParts], parts_arrived_, __ATOMIC_RELEASE);  // finish() copies it out now
                     if ((imm & 0x80U) != 0) {
                         arrived_ = expected;
                         arrived_part_ = 0;
+                        message_ends_.push_back(parts_arrived_);  // held back until this message's header check
                     } else {
                         ++arrived_part_;
                     }
+                    publish_parts();  // finish() copies the published parts out now
                     did = true;
                 }
                 // Send completions: TX slots free again.
@@ -1953,6 +1957,8 @@ private:
                                                      std::to_string(peer.tag) + ", layer " + std::to_string(peer.layer) + "; this rank: " +
                                                      std::to_string(cur.bytes) + " bytes, tag " + std::to_string(cur.header.tag) +
                                                      ", layer " + std::to_string(cur.header.layer) + ")");
+                        message_ends_.pop_front();  // header checked: its last part may be published
+                        publish_parts();
                         __atomic_store_n(&flags_host_[kRxFlag], s, __ATOMIC_RELEASE);
                         const auto now = std::chrono::steady_clock::now();
                         {
@@ -2047,6 +2053,17 @@ private:
     // Progress thread.
     std::uint64_t arrived_ = 0, tx_done_ = 0, grant_sent_ = 0, idle_passes_ = 0, parts_arrived_ = 0;
     std::uint32_t arrived_part_ = 0;
+    // Cumulative part counts at the end of each fully arrived message not yet header-checked (progress thread); the
+    // published count stops one short of the first of them, so a message's last part is visible only once checked.
+    std::deque<std::uint64_t> message_ends_;
+    std::uint64_t parts_published_ = 0;
+    void publish_parts() noexcept {
+        const std::uint64_t cap = message_ends_.empty() ? parts_arrived_ : message_ends_.front() - 1;
+        if (cap > parts_published_) {
+            parts_published_ = cap;
+            __atomic_store_n(&flags_host_[kRxParts], cap, __ATOMIC_RELEASE);
+        }
+    }
     std::atomic<std::uint64_t> published_{0};
     std::thread thread_;
     std::mutex mutex_;
