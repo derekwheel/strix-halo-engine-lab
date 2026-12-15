@@ -89,6 +89,8 @@ int main() try {
     require(classify_rdma_link(100U, true).key() == "rdma-host-100+direct");
     require(classify_rdma_link(0U, false).key() == "unknown");
     require(classify_rdma_link(0U, true).key() == "unknown");
+    require(LinkLayout{2U, 2U, 40U, false, LinkKind::none}.key() == "unknown");
+    require(!LinkLayout{2U, 2U, 40U, false, LinkKind::none}.known());
     constexpr std::string_view measured_rdma[] = {"usb4-host-2x2x40", "rdma-host-25+direct"};
     require(measured_layout(classify_rdma_link(25U, true), measured_rdma));
     require(!measured_layout(classify_rdma_link(25U, false), measured_rdma));

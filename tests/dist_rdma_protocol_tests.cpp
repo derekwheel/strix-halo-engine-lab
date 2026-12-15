@@ -540,6 +540,10 @@ void test_port_link_gbps() {
     expect(rp::rdma_port_link_gbps(1U, 4U) == 10U, "1X QDR = 10 Gb/s");
     expect(rp::rdma_port_link_gbps(2U, 16U) == 56U, "4X FDR = 56 Gb/s");
     expect(rp::rdma_port_link_gbps(2U, 1U) == 10U, "4X SDR = 10 Gb/s");
+    expect(rp::rdma_port_link_gbps(4U, 2U) == 40U, "8X DDR = 40 Gb/s");
+    expect(rp::rdma_port_link_gbps(8U, 8U) == 120U, "12X FDR10 = 120 Gb/s");
+    expect(rp::rdma_port_link_gbps(1U, 2U) == 5U, "1X DDR = 5 Gb/s");
+    expect(rp::rdma_port_link_gbps(2U, 8U) == 40U, "4X FDR10 = 40 Gb/s");
     expect(rp::rdma_port_link_gbps(1U, 1U) == 0U, "1X SDR (2.5 Gb/s) is fractional -> 0");
     expect(rp::rdma_port_link_gbps(0U, 32U) == 0U, "unknown width -> 0");
     expect(rp::rdma_port_link_gbps(1U, 0U) == 0U, "unknown speed -> 0");

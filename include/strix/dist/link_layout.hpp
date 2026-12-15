@@ -1,11 +1,11 @@
 #pragma once
-// The negotiated pair link layout as data (backend-neutral, host-only): how many cables carry host streams, how many
-// host streams each cable carries, their common raw link rate, and whether a GPU-direct device exchange is open.
-// A pair speed receipt is valid only on the layout it was timed on (the host stream count per cable sets the exposed
-// exchange time), so an engine admits a measured pair execution only on a layout listed with a receipt and spells
-// layout_key() into its execution key. Examples: USB4 layout 1 (data0 + data1 host on both cables) through
-// usb4-auto = "usb4-host-2x2x40"; layout 2bq (data0 host, data1 gpu_direct on both cables) through usb4-auto =
-// "usb4-host-2x1x40", through usb4gpu = "usb4-host-2x1x40+direct".
+// The negotiated pair link layout as data (backend-neutral, host-only): for USB4, how many cables carry host streams,
+// how many host streams each cable carries, their common raw link rate, and whether a GPU-direct device exchange is
+// open; for RoCE v2 RDMA, the negotiated port rate in integer Gb/s and GPU-direct state. A pair speed receipt is valid
+// only on the layout it was timed on (link rate and stream count set the exposed exchange time), so an engine admits a
+// measured pair execution only on a layout listed with a receipt and spells key() into its execution key. Examples:
+// USB4 layout 1 through usb4-auto = "usb4-host-2x2x40"; layout 2bq through usb4-auto = "usb4-host-2x1x40", through
+// usb4gpu = "usb4-host-2x1x40+direct"; 25 Gb/s RoCE v2 RDMA = "rdma-host-25" or "rdma-host-25+direct".
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -24,16 +24,27 @@ struct LinkLayout {
     LinkKind kind = LinkKind::none;
     // Every field determined: a uniform layout a receipt can name.
     [[nodiscard]] bool known() const noexcept {
-        if (kind == LinkKind::rdma) return link_gbps != 0;
-        return cables != 0 && host_per_cable != 0 && link_gbps != 0;
+        switch (kind) {
+        case LinkKind::none: return false;
+        case LinkKind::usb4_host: return cables != 0 && host_per_cable != 0 && link_gbps != 0;
+        case LinkKind::rdma: return link_gbps != 0;
+        }
+        return false;
     }
     // "usb4-host-<cables>x<per cable>x<Gb/s>[+direct]" or "rdma-host-<Gb/s>[+direct]"; "unknown" otherwise.
     [[nodiscard]] std::string key() const {
         if (!known()) return "unknown";
-        std::string k = kind == LinkKind::rdma
-            ? "rdma-host-" + std::to_string(link_gbps)
-            : "usb4-host-" + std::to_string(cables) + "x" + std::to_string(host_per_cable) + "x" +
-                  std::to_string(link_gbps);
+        std::string k;
+        switch (kind) {
+        case LinkKind::none: return "unknown";
+        case LinkKind::usb4_host:
+            k = "usb4-host-" + std::to_string(cables) + "x" + std::to_string(host_per_cable) + "x" +
+                std::to_string(link_gbps);
+            break;
+        case LinkKind::rdma:
+            k = "rdma-host-" + std::to_string(link_gbps);
+            break;
+        }
         if (direct) k += "+direct";
         return k;
     }
