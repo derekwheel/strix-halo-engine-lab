@@ -27,7 +27,7 @@ HybridDevice::HybridDevice(HybridDevice&& other) noexcept
       scales_(std::exchange(other.scales_, nullptr)), fp16_(std::exchange(other.fp16_, nullptr)),
       max_rows_(std::exchange(other.max_rows_, 0U)), width_(std::exchange(other.width_, 0U)),
       bytes_(std::exchange(other.bytes_, 0U)), trimmed_(std::exchange(other.trimmed_, 0U)), tag_(std::move(other.tag_)),
-      regime_(std::move(other.regime_)),
+      content_hex_(std::move(other.content_hex_)), regime_(std::move(other.regime_)),
       wide_(other.wide_) {
     other.matrices_.clear();
 }
@@ -45,6 +45,7 @@ HybridDevice& HybridDevice::operator=(HybridDevice&& other) noexcept {
         bytes_ = std::exchange(other.bytes_, 0U);
         trimmed_ = std::exchange(other.trimmed_, 0U);
         tag_ = std::move(other.tag_);
+        content_hex_ = std::move(other.content_hex_);
         regime_ = std::move(other.regime_);
         wide_ = other.wide_;
     }
@@ -61,6 +62,9 @@ void HybridDevice::release() noexcept {
     matrices_.clear();
     bytes_ = trimmed_ = 0U;
     max_rows_ = width_ = 0U;
+    tag_.clear();
+    content_hex_.clear();
+    regime_.clear();
 }
 
 HybridDevice HybridDevice::load(const hy::Overlay& overlay, unsigned max_rows, std::ostream& log, hy::RowWindow head_rows) {
@@ -116,8 +120,27 @@ HybridDevice HybridDevice::load(const hy::Overlay& overlay, unsigned max_rows, s
         return decline(profile::DeclineOrigin::memory, std::string("the overlay is not resident: ") + e.what());
     }
     out.tag_ = overlay.summary().tag;
+    out.content_hex_ = overlay.content_hex();
     out.regime_ = overlay.regime();
     return out;
+}
+
+std::uint64_t HybridDevice::planned_bytes(const hy::Overlay& overlay, unsigned max_rows, hy::RowWindow head_rows) {
+    if (!overlay.on() || max_rows == 0U) return 0U;
+    std::uint64_t bytes = 0;
+    unsigned width = 0;
+    for (const auto& site : overlay.sites()) {
+        if (!site.bound || site.role == hy::Role::routed_expert) continue;
+        const bool window = site.family_role == hy::Role::head && !head_rows.whole();
+        bytes += weight::rot_lut::resident_bytes(site.bits, site.columns, window ? head_rows.count : site.rows);
+        width = std::max(width, site.columns);
+    }
+    if (width == 0U) return 0U;
+    const unsigned integer_rows = std::min(max_rows, hy::kIntegerRows);
+    bytes += a8_code_words(integer_rows, width) * sizeof(std::uint32_t) + a8_scales(integer_rows, width) * sizeof(float);
+    if (overlay.request().wide == hy::WideRoute::f16 && max_rows >= hy::kWideFromRows)
+        bytes += std::uint64_t{max_rows} * width * sizeof(std::uint16_t);
+    return bytes;
 }
 
 HybridDevice HybridDevice::open(const hy::Family& family, const hy::Request& request, std::string_view regime,

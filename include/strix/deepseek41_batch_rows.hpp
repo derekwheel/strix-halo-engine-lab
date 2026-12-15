@@ -30,7 +30,19 @@
 #include <string_view>
 #include <vector>
 
+namespace strix {
+class TokenSampler;
+}
+
 namespace strix::deepseek41::batch_rows {
+
+// One row of the latest step whose token a sampler decides (BatchForward::sample_decode_rows): the row, the absolute
+// position of the decided token and the request's sampler on the deciding rank (null on the other rank).
+struct SampledRow {
+    std::uint32_t row = 0;
+    std::uint64_t position = 0;
+    TokenSampler* sampler = nullptr;
+};
 
 inline constexpr std::uint32_t segment_rows = 8;
 inline constexpr std::uint32_t qualified_rows = 16;
@@ -230,6 +242,7 @@ struct BudgetVerdict {
 struct ForwardBytes {
     std::uint64_t weights = 0, trellis = 0, state_per_slot = 0, pool = 0, workspace = 0;
     std::uint32_t slots = 0;
+    std::uint64_t hybrid = 0;  // hybrid rot-lut overlay (HybridDevice::device_bytes() + any non-HEADOUT head_rows)
 };
 // The rank's ledger when the forward loads: its own entries, `held_at_load` (the device's total minus free bytes at
 // that moment: every owner already on the device, of this process or another), and `pending` (the owners the caller
@@ -239,6 +252,7 @@ struct ForwardBytes {
     Residency r;
     r.add("weights", f.weights);
     r.add("trellis", f.trellis);
+    if (f.hybrid != 0U) r.add("hybrid-rot-lut", f.hybrid);
     r.add("slot-state", f.state_per_slot * f.slots);
     r.add("kv-pool", f.pool);
     r.add("step-arena-" + std::to_string(rows) + "r", f.workspace);

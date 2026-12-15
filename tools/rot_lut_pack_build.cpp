@@ -2,18 +2,19 @@
 // entries (strix/weight/rot_lut_pack.hpp), coded straight from the source values by
 // strix/weight/host_rot_lut_calib.hpp through strix/weight/rot_lut_pack_build.hpp.
 //
-//   strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6                (one command, any family)
+//   strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|275+6          (one command, any family)
 //       [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] [--out PACK] [--print-plan FILE]
-//       [--cuda|--cuda-device N]
+//       [--cuda|--cuda-device N|--hip|--hip-device N]   (pair matrices on a device: the same bytes; CUDA also
+//                                                      codes calibrated pair matrices)
 //       [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]
 //   strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK
 //       [--moments FILE]... [--heldout MANIFEST]... [--damp 0.005] [--sweeps 3] [--no-feedback] [--no-refit]
-//       [--no-factor-cache] [--threads N] [--jobs N] [--cuda|--cuda-device N] [--report TSV]
+//       [--no-factor-cache] [--threads N] [--jobs N] [--cuda|--cuda-device N|--hip|--hip-device N] [--report TSV]
 //   strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]
 //
 // --auto MIX writes the plan itself (strix/weight/rot_lut_auto_plan.hpp): MIX 4+6 codes routed expert banks 4-bit,
-// 325+6 codes routed expert banks rot-lut325 (3.25-bit), and both keep dense projections and the vocabulary head
-// 6-bit; 6 or 4 code every matrix at that width. --family names the
+// 325+6 codes routed expert banks rot-lut325 (3.25-bit), 275+6 codes them rot-lut275 (2.75-bit), and all three keep
+// dense projections and the vocabulary head 6-bit; 6 or 4 code every matrix at that width. --family names the
 // tensor naming map (the family's own, so the pack names what that family's binding admits; generic: the common GGUF
 // and safetensors layer names). Without --out the pack is written as <checkpoint stem>.rotlut-pack beside the
 // checkpoint, where an engine's sibling discovery finds it (strix/weight/rot_lut_family.hpp). --print-plan writes
@@ -27,8 +28,11 @@
 // matrix is any source that reader decodes (BF16, Q8_0, an expert of a bank as BANK#EXPERT, ...).
 // PLAN: one matrix per line; '#' in column 0 or after white space starts a comment (BANK#EXPERT keeps its '#'):
 //       TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]
-//   BITS 4, 6 or 325 (rot-lut325-h64-pair-v1, 3.25 bit per weight: the routed-expert form, one plain line per expert
-//   matrix, TENSOR 325 routed-expert, no INPUT and no options; such lines code side by side under --jobs); ROLE a single-token label of the site (dense, head, expert-gate, ...); INPUT the name of the
+//   BITS 4, 6, 325 or 275 (rot-lut325-h64-pair-v1 at 3.25 bit per weight and rot-lut275-h64-pair-v1 at 2.75: the
+//   routed-expert forms, one line per expert matrix, and one pack may hold both; without INPUT it is the plain fixed-table coder and such lines code side by side under --jobs, with INPUT
+//   and optionally cone= it is the calibrated pair coder of strix/weight/host_rot_lut_pair_calib.hpp: block feedback,
+//   scale refit and --sweeps descent sweeps under the input's moments, never above the plain coder's output error;
+//   iso-var does not apply); ROLE a single-token label of the site (dense, head, expert-gate, ...); INPUT the name of the
 //   matrix's input in one of the --moments files (strix-calib-moments/v4, full layout), "-" or absent for the plain
 //   squared error; iso-var=ALPHA applies the output-variance correction to the row scales (the vocabulary head),
 //   within the coder's bounds.
@@ -54,6 +58,11 @@
 // matrices (the experts of a routed bank) keeps every thread busy instead of starting a thread team per matrix; a larger
 // matrix waits for those and runs alone on --threads. Entries, JSON lines and report rows stay in plan order and the
 // pack bytes are the same for any --threads and --jobs (the coder's result never depends on its thread count).
+// --cuda / --cuda-device N or --hip / --hip-device N (one of them) code the plain rot-lut325 / rot-lut275 matrices on that device
+// (strix/weight/rot_lut_pack_cuda.hpp, rot_lut_pack_hip.hpp; HIP includes Strix Halo gfx1151): the same payload bytes
+// as the CPU coder, the source streamed in bounded slabs, one device matrix at a time. Both also return the error sums
+// of the image, so the report needs no host decode. --cuda also codes the calibrated pair lines (INPUT with --moments)
+// on the device, with the CPU coder's bytes and numbers. A build without that backend refuses the flag.
 #include "strix/weight/calib_moments.hpp"
 #include "strix/weight/calib_provenance.hpp"
 #include "glm/load/glm_hybrid_rot_lut.hpp"
@@ -67,8 +76,10 @@
 #include "strix/weight/rot_lut_auto_plan.hpp"
 #include "strix/weight/rot_lut_pack_build.hpp"
 #include "strix/weight/rot_lut_pack_cuda.hpp"
+#include "strix/weight/rot_lut_pack_hip.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -113,7 +124,10 @@ struct Args {
     bool factor_cache = true;
     unsigned jobs = 0;  // plain matrices coded at once; 0: --threads
     bool cuda = false;
+    bool cuda_fast = false;
     int cuda_device = 0;
+    bool hip = false;  // the HIP plain pair coder (strix/weight/rot_lut_pack_hip.hpp)
+    int hip_device = 0;
     // One-command mode.
     std::optional<ap::Mix> mix;
     std::string family = "generic", print_plan, dflash, dflash_out;
@@ -130,10 +144,10 @@ struct Job {
 };
 
 constexpr const char* kUsage =
-    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--print-plan FILE] [--cuda|--cuda-device N] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
+    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|275+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--print-plan FILE] [--cuda|--cuda-device N|--hip|--hip-device N] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
     "       strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK [--moments FILE]... "
-    "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-factor-cache] [--threads N] "
-    "[--jobs N] [--cuda|--cuda-device N] [--report TSV]\n"
+    "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-act-order] [--no-factor-cache] [--threads N] "
+    "[--jobs N] [--cuda|--cuda-fast|--cuda-device N|--hip|--hip-device N] [--report TSV]\n"
     "       strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]\n"
     "plan line: TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]";
 
@@ -167,17 +181,28 @@ Args parse(int argc, char** argv) {
         else if (key == "--threads") a.recipe.threads = static_cast<unsigned>(number(key, value(), 1.0, 1024.0));
         else if (key == "--jobs") a.jobs = static_cast<unsigned>(number(key, value(), 1.0, 1024.0));
         else if (key == "--cuda") a.cuda = true;
+        else if (key == "--cuda-fast") {
+            a.cuda = true;
+            a.cuda_fast = true;
+            a.recipe.cuda_fast = true;
+        }
         else if (key == "--cuda-device") {
             a.cuda = true;
             a.cuda_device = static_cast<int>(number(key, value(), 0.0, 1024.0));
         }
+        else if (key == "--hip") a.hip = true;
+        else if (key == "--hip-device") {
+            a.hip = true;
+            a.hip_device = static_cast<int>(number(key, value(), 0.0, 1024.0));
+        }
         else if (key == "--no-feedback") a.recipe.options.feedback = false;
         else if (key == "--no-refit") a.recipe.options.refit = false;
+        else if (key == "--no-act-order") a.recipe.act_order = false;
         else if (key == "--no-factor-cache") a.factor_cache = false;
         else if (key == "--auto") {
             const auto text = value();
             a.mix = ap::parse_mix(text);
-            if (!a.mix) usage("--auto takes 4+6, 325+6, 6 or 4, not " + text);
+            if (!a.mix) usage("--auto takes 4+6, 325+6, 275+6, 6 or 4, not " + text);
         } else if (key == "--family") a.family = value();
         else if (key == "--print-plan") a.print_plan = value();
         else if (key == "--dflash") a.dflash = value();
@@ -190,7 +215,7 @@ Args parse(int argc, char** argv) {
         else usage("unknown argument " + key);
     }
     if (!a.inspect.empty()) {
-        if (!a.plan.empty() || !a.out.empty() || !a.moments.empty() || a.mix || !a.dflash.empty() || a.cuda)
+        if (!a.plan.empty() || !a.out.empty() || !a.moments.empty() || a.mix || !a.dflash.empty() || a.cuda || a.hip)
             usage("--inspect takes only --weights");
         return a;
     }
@@ -206,8 +231,11 @@ Args parse(int argc, char** argv) {
         if (a.weights.empty() || a.plan.empty() || a.out.empty()) usage("--weights and --plan (or --auto) and --out are required");
     }
     if (!a.moments.empty() && a.heldout.empty()) usage("--moments requires at least one --heldout gate manifest");
+    if (a.cuda && a.hip) usage("--cuda and --hip select one device coder: give one of them");
     if (a.cuda && !rl::cuda_pack::compiled())
         throw std::invalid_argument("--cuda requested but this build has no CUDA coder (reconfigure with -DSTRIX_ENABLE_CUDA=ON)");
+    if (a.hip && !rl::hip_pack::compiled())
+        throw std::invalid_argument("--hip requested but this build has no HIP coder (reconfigure with -DSTRIX_ENABLE_HIP_RUNTIME=ON)");
     return a;
 }
 
@@ -240,17 +268,16 @@ std::vector<PlanLine> read_plan(const std::string& path) {
         if (f.size() < 3U || f.size() > 6U) bad("expected TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]");
         PlanLine line;
         line.tensor = f[0];
-        if (f[1] != "4" && f[1] != "6" && f[1] != "325") bad("BITS must be 4, 6 or 325 (rot-lut325, 3.25 bit per weight)");
-        line.bits = f[1] == "4" ? 4U : f[1] == "6" ? 6U : rl::kPairBits;
-        // The 3.25-bit coder is a fixed-table function of the matrix: it reads no statistics and takes no options.
-        if (line.bits == rl::kPairBits && f.size() > 3U && !(f.size() == 4U && f[3] == "-"))
-            bad("a 325 line is plain: TENSOR 325 ROLE");
+        if (f[1] != "4" && f[1] != "6" && f[1] != "325" && f[1] != "275")
+            bad("BITS must be 4, 6, 325 (rot-lut325, 3.25 bit per weight) or 275 (rot-lut275, 2.75 bit per weight)");
+        line.bits = f[1] == "4" ? 4U : f[1] == "6" ? 6U : f[1] == "325" ? rl::kPairBits : rl::kPair275Bits;
         line.role = f[2];
         if (!label(line.role)) bad("ROLE must be a label of [a-z0-9_.@-], at most 64 characters");
         for (std::size_t i = 3; i < f.size(); ++i) {
             constexpr std::string_view iso = "iso-var=", cone = "cone=";
             if (f[i].starts_with(iso)) {
                 if (line.iso_var) bad("iso-var given twice");
+                if (rl::pair_width(line.bits)) bad("iso-var corrects row scales: a pair line has none");
                 line.iso_var = number("iso-var", f[i].substr(iso.size()), 0.0, 1.0);
             } else if (f[i].starts_with(cone)) {
                 if (!line.cone.empty()) bad("cone given twice");
@@ -301,35 +328,33 @@ std::string json(std::string_view s) {
 }
 
 // The tensor naming map of --family over an open checkpoint (the family's own classifier, never a copy of it).
-rl::family::Classifier classifier_of(const std::string& family, const wei::PackCheckpoint& checkpoint) {
+ap::RoleClassifier classifier_of(const std::string& family, const wei::PackCheckpoint& checkpoint) {
     using strix::profile::Name;
-    const auto stage_of_hybrid_role = [](strix::weight::hybrid_rot_lut::Role role) -> std::optional<rl::family::Stage> {
-        namespace hy = strix::weight::hybrid_rot_lut;
-        if (role == hy::Role::head) return rl::family::Stage::head;
-        if (role == hy::Role::routed_expert) return rl::family::Stage::moe;
-        if (role == hy::Role::dense || role == hy::Role::shared_expert || role == hy::Role::drafter)
-            return rl::family::Stage::dense;
-        return std::nullopt;
+    const auto wrap_stage = [](rl::family::Classifier classify) -> ap::RoleClassifier {
+        return [classify = std::move(classify)](std::string_view tensor) -> std::optional<ap::Classification> {
+            if (const auto stage = classify(tensor)) return ap::Classification{*stage, {}};
+            return std::nullopt;
+        };
     };
-    if (family == "generic") return [](std::string_view tensor) { return ap::generic_stage(tensor); };
-    if (family == "dflash") return [](std::string_view tensor) { return ap::dflash_stage(tensor); };
+    if (family == "generic") return wrap_stage([](std::string_view tensor) { return ap::generic_stage(tensor); });
+    if (family == "dflash") return wrap_stage([](std::string_view tensor) { return ap::dflash_stage(tensor); });
     if (family == "glm")
-        return [stage_of_hybrid_role](std::string_view tensor) -> std::optional<rl::family::Stage> {
-            return stage_of_hybrid_role(strix::glm::hybrid_rot_lut::classify(tensor).role);
+        return [](std::string_view tensor) {
+            return ap::hybrid_classification(strix::glm::hybrid_rot_lut::classify(tensor).role);
         };
     if (family == "minimax")
-        return [stage_of_hybrid_role](std::string_view tensor) -> std::optional<rl::family::Stage> {
-            return stage_of_hybrid_role(strix::minimax::hybrid_rot_lut::kFamily.classify(tensor).role);
+        return [](std::string_view tensor) {
+            return ap::hybrid_classification(strix::minimax::hybrid_rot_lut::kFamily.classify(tensor).role);
         };
     if (family == "deepseek41")
-        return [stage_of_hybrid_role](std::string_view tensor) -> std::optional<rl::family::Stage> {
-            return stage_of_hybrid_role(strix::ds41::hybrid_rot_lut::kFamily.classify(tensor).role);
+        return [](std::string_view tensor) {
+            return ap::hybrid_classification(strix::ds41::hybrid_rot_lut::classify(tensor).role);
         };
-    if (family == "hy4") return strix::hy4::rot_lut_request(Name::turbo, {}).classify;
-    if (family == "inkling2-mini") return strix::inkling2::mini_rot_lut_request(Name::turbo, {}, true).classify;
-    if (family == "ernie") return strix::ernie::rot_lut_request(Name::turbo, {}).classify;
+    if (family == "hy4") return wrap_stage(strix::hy4::rot_lut_request(Name::turbo, {}).classify);
+    if (family == "inkling2-mini") return wrap_stage(strix::inkling2::mini_rot_lut_request(Name::turbo, {}, true).classify);
+    if (family == "ernie") return wrap_stage(strix::ernie::rot_lut_request(Name::turbo, {}).classify);
     if (family == "qwen")
-        return [&checkpoint](std::string_view tensor) -> std::optional<rl::family::Stage> {
+        return wrap_stage([&checkpoint](std::string_view tensor) -> std::optional<rl::family::Stage> {
             const auto* raw = checkpoint.find(tensor);
             if (!raw) return std::nullopt;
             strix::ManifestTensor manifest;
@@ -339,7 +364,7 @@ rl::family::Classifier classifier_of(const std::string& family, const wei::PackC
             if (!site) return std::nullopt;
             if (site->site == rl::Site::head) return rl::family::Stage::head;
             return rl::routed(site->site) ? rl::family::Stage::moe : rl::family::Stage::dense;
-        };
+        });
     usage("unknown --family " + family + " (generic, glm, minimax, deepseek41, hy4, inkling2-mini, ernie, qwen)");
 }
 
@@ -392,6 +417,11 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
             if (const auto status = rl::bind_tiles(pack, e.tensor, tiles); !status) throw std::runtime_error(status.detail);
             continue;
         }
+        if (wei::is_rot_lut275_storage(e.storage)) {
+            rl::PackTiles275 tiles;
+            if (const auto status = rl::bind_tiles(pack, e.tensor, tiles); !status) throw std::runtime_error(status.detail);
+            continue;
+        }
         rl::PackMatrix matrix;
         if (const auto status = rl::bind_matrix(pack, e.tensor, matrix); !status) throw std::runtime_error(status.detail);
     }
@@ -399,14 +429,47 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
                  pack.entries().size(), checkpoint ? ", bound to the checkpoint SHA-256" : " (checkpoint not checked)",
                  summary.tag.c_str());
     std::printf("{\"pack\":\"%s\",\"identity\":\"%s\",\"tag\":\"%s\",\"content_identity\":\"%s\",\"checkpoint\":\"%s\","
-                "\"checkpoint_verified\":%s,\"first_gate\":\"%s\",\"lut4_entries\":%zu,\"lut6_entries\":%zu,\"lut325_entries\":%zu,\"weights\":%llu,"
+                "\"checkpoint_verified\":%s,\"first_gate\":\"%s\",\"lut4_entries\":%zu,\"lut6_entries\":%zu,\"lut325_entries\":%zu,\"lut275_entries\":%zu,\"weights\":%llu,"
                 "\"payload_bytes\":%llu,\"bits_per_weight\":%.4f}\n",
                 json(path).c_str(), summary.identity.c_str(), summary.tag.c_str(), hex(pack.identity()).c_str(),
                 hex(pack.checkpoint()).c_str(), checkpoint ? "true" : "false", std::string(summary.first_gate).c_str(),
-                summary.lut4_entries, summary.lut6_entries, summary.lut325_entries,
+                summary.lut4_entries, summary.lut6_entries, summary.lut325_entries, summary.lut275_entries,
                 static_cast<unsigned long long>(summary.weights),
                 static_cast<unsigned long long>(summary.payload_bytes), summary.bits_per_weight());
     return 0;
+}
+
+// Routed down_proj / w2 experts have per-expert SwiGLU hidden coordinates that are unrelated across experts, so
+// shrinking toward a cross-expert pooled matrix mixes incompatible bases; shrink toward each expert's own diag(H_e).
+bool is_routed_down_proj(std::string_view tensor, std::string_view role) noexcept {
+    if (role == "expert-down" || role == "down") return true;
+    return tensor.find("ffn_down") != std::string_view::npos || tensor.find("down_proj") != std::string_view::npos ||
+           tensor.find(".w2.") != std::string_view::npos || tensor.ends_with(".w2");
+}
+
+rl::calib::ConeTarget cone_target_of(const PlanLine& line) noexcept {
+    if (line.cone == "self-diag" || line.cone == "diag" || is_routed_down_proj(line.tensor, line.role))
+        return rl::calib::ConeTarget::own_diagonal;
+    return rl::calib::ConeTarget::pooled;
+}
+
+// The factor of an input in a statistics file: one per basis (a pair line rotates its moments by H64 blocks),
+// cone target, cone pool, tau and damp.
+std::string factor_key(const PlanLine& line, std::size_t columns, double damp, bool act_order) {
+    const auto hex64 = [](double v) {
+        char buf[17];
+        std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(std::bit_cast<std::uint64_t>(v)));
+        return std::string(buf);
+    };
+    const auto target = line.cone.empty() ? rl::calib::ConeTarget::pooled : cone_target_of(line);
+    const std::string_view pool = target == rl::calib::ConeTarget::own_diagonal ? std::string_view{} : std::string_view(line.cone);
+    std::string key = rl::pair_width(line.bits) ? (act_order ? "pair_ao|" : "pair|") : "g32|";
+    key += std::to_string(line.input.size()) + ":" + line.input + "|";
+    key += std::to_string(static_cast<unsigned>(target)) + "|";
+    key += std::to_string(pool.size()) + ":" + std::string(pool) + "|";
+    const double tau = line.cone.empty() ? 0.0 : line.tau.value_or(rl::calib::cone_tau(columns));
+    key += hex64(tau) + "|" + hex64(damp);
+    return key;
 }
 
 struct Statistics {
@@ -419,9 +482,11 @@ struct Statistics {
 struct FactorCache {
     struct Slot {
         std::shared_ptr<const rl::calib::Factor> factor;
+        std::uint64_t gpu_token = 0;
         std::size_t uses = 0;  // plan lines still to code against this input
     };
     std::map<std::string, Slot> inputs;
+    std::uint64_t next_token = 1U;
 };
 
 Statistics read_statistics(const std::string& path, const wei::calib::Provenance& heldout) {
@@ -447,7 +512,14 @@ int build(const Args& a, const Job& job) {
         throw std::runtime_error("index " + job.weights + ": " + status.detail);
     auto plan = job.mix ? generate_plan(job, checkpoint) : read_plan(job.plan);
     if (a.cuda)
-        std::fprintf(stderr, "cuda coder enabled (device %d): rot-lut325 plain matrices use CUDA; others stay on CPU\n", a.cuda_device);
+        std::fprintf(stderr, "cuda coder enabled (device %d%s): rot-lut325 / rot-lut275 matrices (plain and calibrated) use CUDA; "
+                             "others stay on CPU\n",
+                     a.cuda_device, a.cuda_fast ? ", fast GPU FP64 factor + FP32 FFMA" : ", bit-exact FP64");
+    if (a.hip)
+        std::fprintf(stderr, "hip coder enabled (device %d): rot-lut325 / rot-lut275 plain matrices use HIP; others stay on CPU\n", a.hip_device);
+    // The calibrated pair coder's device session, opened at the first calibrated pair matrix; it keeps the last factor
+    // resident, so the matrices that share an input factor upload it once.
+    std::unique_ptr<rl::cuda_pack::PairCalibDevice> calib_device;
     static const std::vector<std::string> no_statistics;
     const auto& moment_files = job.statistics ? a.moments : no_statistics;
     // Every matrix resolves and has an admitted shape before the checkpoint is hashed or anything is written.
@@ -457,10 +529,10 @@ int build(const Args& a, const Job& job) {
             throw std::runtime_error(line.tensor + ": " + status.detail);
         line.weights = static_cast<std::uint64_t>(source.rows) * source.columns;
         std::uint64_t bytes = 0;
-        if (line.bits == rl::kPairBits) {
-            if (strix::core::rot_lut325::Shape{static_cast<std::uint32_t>(source.rows), static_cast<std::uint32_t>(source.columns), 1U}
-                    .bytes() == 0U)
-                throw std::runtime_error(line.tensor + ": a rot-lut325 matrix needs complete 64-column groups and tiles");
+        if (rl::pair_width(line.bits)) {
+            if (rl::pair_payload_bytes(line.bits, source.rows, source.columns) == 0U)
+                throw std::runtime_error(line.tensor + ": a " + std::string(rl::pair_name(line.bits)) +
+                                         " matrix needs complete 64-column groups and tiles");
         } else if (const auto status = wei::rot_lut_payload_bytes(rl::storage_of(line.bits), source.rows, source.columns, bytes); !status)
             throw std::runtime_error(line.tensor + ": " + status.detail);
         if (!line.input.empty() && moment_files.empty()) throw std::runtime_error(line.tensor + ": input " + line.input + " needs --moments");
@@ -499,17 +571,28 @@ int build(const Args& a, const Job& job) {
         std::vector<float> w;
         Coded out;
         if (const auto status = source.decode(w, &out.source_digest); !status) throw std::runtime_error(line.tensor + ": " + status.detail);
-        if (line.bits == rl::kPairBits) {
+        const bool pair = rl::pair_width(line.bits);
+        if (pair && !statistics) {
             const auto pair_started = Clock::now();
             if (a.cuda) {
                 // Bitwise the CPU coder's payload (rot_lut_pack_cuda.hpp); the rows stream through the device.
                 rl::cuda_pack::PairCoderOptions options;
                 options.device = a.cuda_device;
                 rl::cuda_pack::PairCoderResult cuda_pair;
-                rl::cuda_pack::code_pair_matrix(w, source.rows, source.columns, options, cuda_pair);
-                out.coded = rl::build::pair_coded_matrix(w, source.rows, source.columns, std::move(cuda_pair.payload));
+                rl::cuda_pack::code_pair_matrix(w, source.rows, source.columns, options, cuda_pair, line.bits);
+                // The device's own error sums of the decoded image: no second decode on the host.
+                out.coded = rl::build::pair_coded_matrix_of_result(line.bits, w, source.rows, source.columns, std::move(cuda_pair));
+            } else if (a.hip) {
+                // Bitwise the CPU coder's payload and error sums (rot_lut_pack_hip.hpp): no host decode.
+                rl::hip_pack::PairCoderOptions options;
+                options.device = a.hip_device;
+                rl::hip_pack::PairCoderResult hip_pair;
+                rl::hip_pack::code_pair_matrix(w, source.rows, source.columns, options, hip_pair, line.bits);
+                out.coded = rl::build::pair_coded_matrix_of_result(line.bits, w, source.rows, source.columns, std::move(hip_pair));
             } else {
-                out.coded = rl::build::code_pair_matrix(w, source.rows, source.columns);
+                out.coded = line.bits == rl::kPair275Bits
+                    ? rl::build::code_plain_pair_matrix<rl::build::PairFormat275>(w, source.rows, source.columns)
+                    : rl::build::code_plain_pair_matrix<rl::build::PairFormat325>(w, source.rows, source.columns);
             }
             out.seconds = seconds_since(pair_started);
             return out;
@@ -519,9 +602,16 @@ int build(const Args& a, const Job& job) {
         recipe.iso_var = line.iso_var;
         recipe.threads = threads;
         std::shared_ptr<const rl::calib::Factor> factor;
+        double gpu_factor_identity_error = 0.0;
+        bool use_gpu_factor = false;
         wei::Digest256& calibration = out.calibration;
         bool& factor_reused = out.factor_reused;
         double& tau = out.tau;
+        // A pair entry reads its moments in the H64 basis of its format, the others in the H256 one.
+        const auto make_factor = [&](std::vector<double> moments, double damp) {
+            return pair ? rl::build::make_pair_factor(std::move(moments), source.columns, damp, recipe.threads, recipe.act_order)
+                        : rl::build::make_factor(std::move(moments), source.columns, damp, recipe.threads);
+        };
         if (statistics) {
             const auto full = [&](const std::string& name) {
                 const auto* input = statistics->set.find(name);
@@ -531,43 +621,112 @@ int build(const Args& a, const Job& job) {
                                              std::to_string(source.columns));
                 return input;
             };
-            const auto* input = full(line.input);
-            if (!line.cone.empty()) {
-                // A routed expert: its own moments (none when no row was routed to it) shrunk towards the bank's.
-                const auto* pooled = full(line.cone);
-                wei::calib::require_rows(*pooled, "calibration");
-                tau = line.tau.value_or(rl::calib::cone_tau(source.columns));
-                auto moments = rl::build::cone_moments(input->rows != 0U ? input->h : std::vector<double>{}, input->rows, pooled->h,
-                                                       source.columns, tau, recipe.damp);
-                factor = std::make_shared<const rl::calib::Factor>(
-                    rl::build::make_factor(std::move(moments), source.columns, 0.0, recipe.threads));
-                const rl::build::Cone cone{line.cone, tau};
-                calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe, &cone);
-            } else {
-                wei::calib::require_rows(*input, "calibration");
+            const auto cached_factor = [&](const std::string& key, auto&& build_factor) {
                 if (cache) {
-                    const auto slot = cache->inputs.find(line.input);
+                    const auto slot = cache->inputs.find(key);
                     if (slot != cache->inputs.end()) {
                         if (slot->second.factor) {
                             factor = slot->second.factor;
                             factor_reused = true;
                         } else {
-                            factor = std::make_shared<const rl::calib::Factor>(
-                                rl::build::make_factor(input->h, source.columns, recipe.damp, recipe.threads));
+                            factor = std::make_shared<const rl::calib::Factor>(build_factor());
                             slot->second.factor = factor;
                         }
                         if (--slot->second.uses == 0U) cache->inputs.erase(slot);
+                        return;
                     }
                 }
-                if (!factor) {
-                    factor = std::make_shared<const rl::calib::Factor>(
-                        rl::build::make_factor(input->h, source.columns, recipe.damp, recipe.threads));
+                factor = std::make_shared<const rl::calib::Factor>(build_factor());
+            };
+            const auto* input = full(line.input);
+            const std::string key = factor_key(line, source.columns, recipe.damp, recipe.act_order);
+            if (pair && a.cuda_fast) {
+                if (!calib_device) {
+                    rl::cuda_pack::PairCalibOptions options;
+                    options.device = a.cuda_device;
+                    options.fast = true;
+                    calib_device = std::make_unique<rl::cuda_pack::PairCalibDevice>(options);
                 }
+                std::uint64_t token = 0U;
+                if (cache) {
+                    const auto slot = cache->inputs.find(key);
+                    if (slot != cache->inputs.end()) {
+                        if (slot->second.gpu_token == 0U) slot->second.gpu_token = cache->next_token++;
+                        token = slot->second.gpu_token;
+                        if (--slot->second.uses == 0U) cache->inputs.erase(slot);
+                    }
+                }
+                bool rebuilt = false;
+                if (!line.cone.empty()) {
+                    const auto target = cone_target_of(line);
+                    const wei::calib::InputMoments* pooled = nullptr;
+                    if (target == rl::calib::ConeTarget::pooled) {
+                        pooled = full(line.cone);
+                        wei::calib::require_rows(*pooled, "calibration");
+                    }
+                    tau = line.tau.value_or(rl::calib::cone_tau(source.columns));
+                    static const std::vector<double> empty_moments;
+                    auto moments = rl::build::cone_moments(input->rows != 0U ? input->h : empty_moments, input->rows,
+                                                           pooled ? pooled->h : empty_moments, source.columns, tau, recipe.damp, target);
+                    gpu_factor_identity_error = calib_device->bind_moments_gpu(token, moments, source.columns, 0.0, recipe.act_order, rebuilt);
+                    const rl::build::Cone cone{target == rl::calib::ConeTarget::own_diagonal ? std::string_view("self-diag") : std::string_view(line.cone),
+                                               tau, target};
+                    calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe, &cone);
+                } else {
+                    wei::calib::require_rows(*input, "calibration");
+                    gpu_factor_identity_error = calib_device->bind_moments_gpu(token, input->h, source.columns, recipe.damp, recipe.act_order,
+                                                                               rebuilt);
+                    calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe);
+                }
+                factor_reused = !rebuilt;
+                use_gpu_factor = true;
+            } else if (!line.cone.empty()) {
+                // A routed expert: gate/up shrink toward the bank's pooled input moments; down_proj/w2 (or explicit
+                // cone=self-diag) shrinks toward the expert's own diag(H_e) to avoid cross-expert hidden basis mixing.
+                const auto target = cone_target_of(line);
+                const wei::calib::InputMoments* pooled = nullptr;
+                if (target == rl::calib::ConeTarget::pooled) {
+                    pooled = full(line.cone);
+                    wei::calib::require_rows(*pooled, "calibration");
+                }
+                tau = line.tau.value_or(rl::calib::cone_tau(source.columns));
+                cached_factor(key, [&] {
+                    static const std::vector<double> empty_moments;
+                    auto moments = rl::build::cone_moments(input->rows != 0U ? input->h : empty_moments, input->rows,
+                                                           pooled ? pooled->h : empty_moments, source.columns, tau, recipe.damp, target);
+                    return make_factor(std::move(moments), 0.0);
+                });
+                const rl::build::Cone cone{target == rl::calib::ConeTarget::own_diagonal ? std::string_view("self-diag") : std::string_view(line.cone),
+                                           tau, target};
+                calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe, &cone);
+            } else {
+                wei::calib::require_rows(*input, "calibration");
+                cached_factor(key, [&] { return make_factor(input->h, recipe.damp); });
                 calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe);
             }
         }
         const auto code_started = Clock::now();
-        out.coded = rl::build::code_matrix(w, source.rows, source.columns, factor.get(), recipe);
+        if (pair && use_gpu_factor) {
+            out.coded = line.bits == rl::kPair275Bits
+                ? rl::build::code_pair_matrix_resident<rl::build::PairFormat275>(*calib_device, w, source.rows, source.columns,
+                                                                                 gpu_factor_identity_error, recipe)
+                : rl::build::code_pair_matrix_resident<rl::build::PairFormat325>(*calib_device, w, source.rows, source.columns,
+                                                                                 gpu_factor_identity_error, recipe);
+        } else if (pair && a.cuda) {
+            // Bitwise the CPU calibrated coder's entry and numbers (rot_lut_pack_cuda.hpp).
+            if (!calib_device) {
+                rl::cuda_pack::PairCalibOptions options;
+                options.device = a.cuda_device;
+                calib_device = std::make_unique<rl::cuda_pack::PairCalibDevice>(options);
+            }
+            out.coded = line.bits == rl::kPair275Bits
+                ? rl::build::code_pair_matrix<rl::build::PairFormat275>(*calib_device, w, source.rows, source.columns, factor, recipe)
+                : rl::build::code_pair_matrix<rl::build::PairFormat325>(*calib_device, w, source.rows, source.columns, factor, recipe);
+        } else if (line.bits == rl::kPair275Bits) {
+            out.coded = rl::build::code_pair_matrix<rl::build::PairFormat275>(w, source.rows, source.columns, *factor, recipe);
+        } else if (pair) {
+            out.coded = rl::build::code_pair_matrix<rl::build::PairFormat325>(w, source.rows, source.columns, *factor, recipe);
+        } else out.coded = rl::build::code_matrix(w, source.rows, source.columns, factor.get(), recipe);
         out.seconds = seconds_since(code_started);
         return out;
     };
@@ -591,7 +750,11 @@ int build(const Args& a, const Job& job) {
         if (coded.calibrated)
             std::printf(",\"damp\":%g,\"factor_identity_error\":%.3e,\"factor_reused\":%s,\"relative_output_error\":%.6e",
                         recipe.damp, coded.factor_identity_error, factor_reused ? "true" : "false", coded.relative_output_error);
-        if (!line.cone.empty()) std::printf(",\"cone\":\"%s\",\"cone_tau\":%g", json(line.cone).c_str(), tau);
+        if (coded.calibrated && std::isfinite(coded.plain_output_error))
+            std::printf(",\"plain_relative_output_error\":%.6e", coded.plain_output_error);
+        if (!line.cone.empty())
+            std::printf(",\"cone\":\"%s\",\"cone_target\":\"%s\",\"cone_tau\":%g", json(line.cone).c_str(),
+                        cone_target_of(line) == rl::calib::ConeTarget::own_diagonal ? "own-diagonal" : "pooled", tau);
         if (recipe.iso_var) std::printf(",\"iso_var_alpha\":%g,\"iso_var_mean_factor\":%.6f", *recipe.iso_var, coded.iso_var_mean_factor);
         std::printf("}\n");
         std::fflush(stdout);
@@ -619,8 +782,9 @@ int build(const Args& a, const Job& job) {
             FactorCache cache;
             if (a.factor_cache) {
                 for (const auto& line : plan)
-                    if (!line.done && !line.input.empty() && line.cone.empty() && statistics.set.find(line.input))
-                        ++cache.inputs[line.input].uses;
+                    if (!line.done && !line.input.empty())
+                        if (const auto* input = statistics.set.find(line.input))
+                            ++cache.inputs[factor_key(line, input->width, a.recipe.damp, a.recipe.act_order)].uses;
                 std::erase_if(cache.inputs, [](const auto& entry) { return entry.second.uses < 2U; });
             }
             for (auto& line : plan)
@@ -637,7 +801,7 @@ int build(const Args& a, const Job& job) {
     };
     for (auto& line : plan) {
         if (line.done) continue;
-        const bool pooled = jobs > 1U && line.input.empty() && line.weights <= kPooledWeights && !(a.cuda && line.bits == rl::kPairBits);
+        const bool pooled = jobs > 1U && line.input.empty() && line.weights <= kPooledWeights && !((a.cuda || a.hip) && rl::pair_width(line.bits));
         while (!pending.empty() && (!pooled || pending.size() >= jobs)) commit_oldest();
         if (!line.input.empty()) throw std::runtime_error(line.tensor + ": no --moments file holds input " + line.input);
         if (!pooled) {

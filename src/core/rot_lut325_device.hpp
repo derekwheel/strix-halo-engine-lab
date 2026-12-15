@@ -1,7 +1,10 @@
 #pragma once
 
-// Common Wave32/warp32 weight walk. The backend supplies register LUT
-// access, exchange and conversion, and instantiates this schedule once.
+// Common Wave32/warp32 weight walk of the H64 pair formats. The backend
+// supplies register LUT access, exchange and conversion (Ops), and names
+// the format whose tiles it decodes (Ops::Format: the bytes a lane loads
+// per tile and their decode; Pair325 in rot_lut325_a8_device.hpp, Pair275
+// in rot_lut275_device.hpp). It instantiates this schedule once per format.
 #include "strix/core/rot_lut325_launch.hpp"
 #include "moe_core/rot_lut325_device.hpp"
 
@@ -86,7 +89,7 @@ __device__ __forceinline__ void half_group(const Ops& ops, float (&sum)[Rows], u
     // Bound code size for wide verification windows. Do not index a
     // register array dynamically, which can create a private stack.
     const unsigned d = fourth(a, b, c);
-    constexpr unsigned unroll = Rows > 4 ? 1 : 4;
+    constexpr unsigned unroll = Rows > 1 ? 1 : 4;
     #pragma unroll unroll
     for (unsigned p = 0; p < 4; ++p) {
         const unsigned code = a;
@@ -111,8 +114,8 @@ __device__ __forceinline__ void reduce(float (&sum)[Rows], unsigned lanes) {
 // projection without permitting an out-of-range read.
 template <class Ops, unsigned Rows, bool Routed>
 __global__ void project(Work w) {
-    unsigned panel = blockIdx.x * kWaves + threadIdx.x / kLanes;
-    if constexpr (Rows == 1) panel = Ops::uniform_panel(panel);
+    using Format = typename Ops::Format;
+    unsigned panel = Ops::uniform_panel(blockIdx.x * kWaves + threadIdx.x / kLanes);
     if (panel >= w.panels) return;
     const unsigned lanes = 1U << w.lane_shift;
     const unsigned lane = threadIdx.x % kLanes, within = lane & (lanes - 1);
@@ -126,20 +129,15 @@ __global__ void project(Work w) {
         if (!within) w.projected[at] = __int_as_float(0x7fc00000);
         return;
     }
-    const auto* tile = w.tiles + (std::size_t{expert} * w.panels + panel) * w.steps * kTileBytes;
+    const auto* tile = w.tiles + (std::size_t{expert} * w.panels + panel) * w.steps * Format::kTileBytes;
     const auto* x = w.rotated + std::size_t{input} * stride + within;
     float sum[Rows]{};
     const Ops ops(lane);
     #pragma unroll 1
     for (unsigned step = 0; step < w.steps; ++step) {
-        const auto* t = tile + std::size_t{step} * kTileBytes;
-        const uint4 a = reinterpret_cast<const uint4*>(t)[lane];
-        const uint2 b = reinterpret_cast<const uint2*>(t + 16 * kLanes)[lane];
-        const unsigned f = reinterpret_cast<const std::uint16_t*>(t + kScaleOffset)[lane];
-        const float scale = Ops::widen(half_bits(f)) * kUnit;
-        const auto* v = x + step * lanes * 16;
-        half_group(ops, sum, a.x, a.y, a.z, scale, v, lanes, stride, w.inputs);
-        half_group(ops, sum, a.w, b.x, b.y, scale, v + 8 * lanes, lanes, stride, w.inputs);
+        const auto words = Format::load(tile + std::size_t{step} * Format::kTileBytes, lane);
+        const float scale = Ops::widen(half_bits(words.f)) * kUnit;
+        Format::group(ops, sum, words, scale, x + step * lanes * 16, lanes, stride, w.inputs);
     }
     reduce<Ops, 1>(sum, lanes);
     reduce<Ops, 2>(sum, lanes);
@@ -154,7 +152,7 @@ __global__ void project(Work w) {
 }
 
 template <class Ops, class Runtime>
-typename Runtime::Error launch(const Launch& a, typename Runtime::Stream stream) {
+typename Runtime::Error launch(const BasicLaunch<typename Ops::Format::Shape>& a, typename Runtime::Stream stream) {
     using Grid = typename Runtime::Grid;
     const auto p = a.checked_plan();
     if (!p) return Runtime::invalid;

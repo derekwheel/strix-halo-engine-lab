@@ -3,9 +3,12 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/weight/formats/rot_lut_g32.hpp"
+#include "core/hip_rot_lut_a8_wmma.hpp"
 #include "core/rot_lut325_a8_device.hpp"
 #include "core/rot_lut325_device.hpp"
 #include "core/wave_uniform.hpp"
+
+#include <cstring>
 
 namespace strix::hip_rot_lut325 {
 namespace rl = strix::core::rot_lut325;
@@ -31,8 +34,16 @@ constexpr g32::Codebook16 signed_table(const std::array<std::int8_t, 16>& levels
 inline constexpr auto kXLevels = signed_table(rl::kX);
 inline constexpr auto kYLevels = signed_table(rl::kY);
 
-struct Wave32 {
-    __device__ explicit Wave32(unsigned) {}
+// The register tables of one pair format: biased bytes for the FP32 walk, signed bytes for the integer walk.
+struct Tables325 {
+    using Format = rl::device::Pair325;
+    static constexpr auto x = kXTable, y = kYTable, x_levels = kXLevels, y_levels = kYLevels;
+};
+
+template <class Tables>
+struct Wave32Of {
+    using Format = typename Tables::Format;
+    __device__ explicit Wave32Of(unsigned) {}
     // One panel per complete wave. Keeping this base scalar on the
     // single-input schedule leaves room for independent activation loads.
     __device__ static __forceinline__ unsigned uniform_panel(unsigned v) {
@@ -47,7 +58,7 @@ struct Wave32 {
     }
     template <bool Y>
     __device__ __forceinline__ float4 lookup(unsigned codes, float scale) const {
-        constexpr auto lut = Y ? kYTable : kXTable;
+        constexpr auto lut = Y ? Tables::y : Tables::x;
         const unsigned v = g32::codebook16_select(lut, codes & 0x0f0f0f0fU);
         const float base = -128.0F * scale;
         return make_float4(fmaf(static_cast<float>(v & 255U), scale, base),
@@ -58,13 +69,19 @@ struct Wave32 {
     // Four nibbles, one per byte, to their four signed level bytes.
     template <bool Y>
     __device__ static __forceinline__ unsigned levels(unsigned nibbles) {
-        constexpr auto lut = Y ? kYLevels : kXLevels;
+        constexpr auto lut = Y ? Tables::y_levels : Tables::x_levels;
         return g32::codebook16_select(lut, nibbles);
     }
     __device__ static __forceinline__ int dot4(unsigned levels, unsigned codes, int sum) {
         return STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels), true, __builtin_bit_cast(int, codes), sum, false);
     }
+    template <class Epilogue, class Runtime>
+    static typename Runtime::Error launch_wmma_a8(const rl::BasicWalkA8Launch<typename Format::Shape>& a,
+                                                  typename Runtime::Stream stream) {
+        return wmma::launch_wmma_walk_a8<Wave32Of<Tables>, Runtime, Epilogue>(a, stream);
+    }
 };
+using Wave32 = Wave32Of<Tables325>;
 
 struct Runtime {
     using Grid = dim3;
@@ -72,6 +89,31 @@ struct Runtime {
     using Stream = hipStream_t;
     static constexpr Error invalid = hipErrorInvalidValue, success = hipSuccess;
     static Error last_error() { return hipGetLastError(); }
+    static unsigned multiprocessor_count() {
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess || dev < 0) return 0U;
+        static thread_local int cached_dev = -1;
+        static thread_local unsigned cached_cu = 0U;
+        if (dev == cached_dev) return cached_cu;
+        int count = 0;
+        if (hipDeviceGetAttribute(&count, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess || count <= 0)
+            return 0U;
+        cached_dev = dev;
+        cached_cu = static_cast<unsigned>(count);
+        return cached_cu;
+    }
+    static bool has_wmma_iu8() {
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess || dev < 0) return false;
+        static thread_local int cached_dev = -1;
+        static thread_local bool cached_ok = false;
+        if (dev == cached_dev) return cached_ok;
+        hipDeviceProp_t prop{};
+        const bool ok = hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5U) == 0;
+        cached_dev = dev;
+        cached_ok = ok;
+        return ok;
+    }
 };
 
 }  // namespace strix::hip_rot_lut325

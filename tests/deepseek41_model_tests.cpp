@@ -9,6 +9,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -274,14 +275,34 @@ void test_prepared_pack() {
             expect(std::string_view(e.what()).find(reason) != std::string_view::npos, "wrong preparation failure: " + std::string(e.what()));
         }
     };
-#if defined(__linux__)
-    // sysfs has zero allocatable bytes. Both paths must refuse before any mkdir.
-    const auto low = fs::path("/sys") / root.filename() / "pack";
+    // A destination without room: the space query is the test's own, so the refusal does not depend on what any host
+    // filesystem reports. Both paths must refuse before any mkdir, and ask about the nearest existing ancestor.
+    const auto low = root / "low" / "pack";
     for (const bool dry_run : {true, false}) {
-        rejects_pack([&] { prepared::prepare(file, {}, low, 1, 2, false, true, 4, dry_run); }, "insufficient disk space");
+        fs::path asked;
+        {
+            const prepared::ScopedSpaceQuery full([&](const fs::path& where) {
+                asked = where;
+                return std::uintmax_t{1U << 20U};  // below the manifest and headroom alone
+            });
+            rejects_pack([&] { prepared::prepare(file, {}, low, 1, 2, false, true, 4, dry_run); }, "insufficient disk space");
+        }
         expect(!fs::exists(low.parent_path()), "low disk leaves an absent pack root untouched");
+        expect(!asked.empty() && fs::equivalent(asked, root), "the space check asks the nearest existing ancestor");
     }
-#endif
+    {
+        // an unreadable answer is refused too, and a nested scope restores the outer query
+        const prepared::ScopedSpaceQuery roomy([](const fs::path&) { return std::numeric_limits<std::uintmax_t>::max() / 2U; });
+        {
+            const prepared::ScopedSpaceQuery unknown([](const fs::path&) { return static_cast<std::uintmax_t>(-1); });
+            rejects_pack([&] { prepared::prepare(file, {}, low, 1, 2, false, true, 4, true); }, "could not read available disk space");
+        }
+        prepared::prepare(file, {}, low, 1, 2, false, true, 4, true);  // dry run with room: admitted, nothing written
+        expect(!fs::exists(low.parent_path()), "an admitted dry run writes nothing");
+    }
+    // the scopes are gone: the filesystem's own answer admits the same dry run
+    prepared::prepare(file, {}, low, 1, 2, false, true, 4, true);
+    expect(!fs::exists(low.parent_path()), "the default space query is restored");
     rejects_pack([&] { prepared::prepare(file, {}, {}, 1, 2, false, true, 1); }, "partial layer packs");
     rejects_pack([&] { prepared::prepare(file, {}, parent / "partial", 1, 2, false, true, 1); }, "partial layer packs");
     prepared::prepare(file, {}, {}, 1, 2, false, true, 4);
@@ -455,6 +476,30 @@ int main() try {
                        "byte count mismatch", "byte count");
         expect_invalid([&] { admit_file(PinnedFileKind::draft_mxfp4, pin.bytes, identity_from_hex(pin.sha256_hex)); },
                        "the target hash does not admit the draft");
+        expect(match_pinned_file(PinnedFileKind::target_q2, pin.bytes, identity_from_hex(pin.sha256_hex)) == &pin,
+               "match_pinned_file recognizes the 1017 target pin");
+        expect(match_pinned_file(PinnedFileKind::target_q2, pin.bytes, other) == nullptr,
+               "match_pinned_file returns nullptr for non-pinned digest");
+        expect(is_pinned_filename(PinnedFileKind::target_q2, pin.file_name), "is_pinned_filename matches 1017 target");
+        expect(!is_pinned_filename(PinnedFileKind::target_q2, "DeepSeek-V4.1-Flash-1214-Q2.gguf"),
+               "is_pinned_filename does not pin 1214 target");
+
+        const auto& vpin = pinned_file(PinnedFileKind::vision_bf16);
+        VisionConfig v1017;
+        v1017.source_revision = std::string(pinned_source_revision);
+        admit_vision_file(v1017, vpin.bytes, identity_from_hex(vpin.sha256_hex));
+        expect_invalid([&] { admit_vision_file(v1017, vpin.bytes - 1U, identity_from_hex(vpin.sha256_hex)); },
+                       "1017 vision enforces pinned byte count", "byte count");
+        expect_invalid([&] { admit_vision_file(v1017, vpin.bytes, other); }, "1017 vision enforces pinned SHA-256", "SHA-256");
+
+        VisionConfig v1214;
+        v1214.source_revision = std::string(pinned_source_revision_1214);
+        admit_vision_file(v1214, vpin.bytes + 4096U, other);
+
+        VisionConfig vbad;
+        vbad.source_revision = "0000";
+        expect_invalid([&] { admit_vision_file(vbad, vpin.bytes, identity_from_hex(vpin.sha256_hex)); },
+                       "unadmitted vision source revision rejected", "source revision");
     }
 
     // Optional: the real files' headers (set the paths on a node).

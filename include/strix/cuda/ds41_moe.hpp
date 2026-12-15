@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace strix::ds41::cuda {
 
@@ -41,6 +42,16 @@ struct ExpertWeights {
     const std::uint8_t* gate = nullptr;
     const std::uint8_t* up = nullptr;
     const std::uint8_t* down = nullptr;
+    // Optional device pointer tables [local_expert] for non-contiguous device-resident experts (C05):
+    // when non-null, expert e reads gate_ptrs[e] / up_ptrs[e] / down_ptrs[e] directly (no D2D staging copy).
+    const std::uint8_t* const* gate_ptrs = nullptr;
+    const std::uint8_t* const* up_ptrs = nullptr;
+    const std::uint8_t* const* down_ptrs = nullptr;
+    // Optional pinned host pointers for RAM-resident experts (C02): when device pointers are null and
+    // host_gate is non-null, ExpertSweep copies directly via H2D instead of reading from the file.
+    const std::uint8_t* host_gate = nullptr;
+    const std::uint8_t* host_up = nullptr;
+    const std::uint8_t* host_down = nullptr;
 };
 
 // Window routes in device memory (build_window_routes / restrict_routes of ds41_moe.hpp): the union experts in
@@ -176,6 +187,7 @@ struct MoeRange {
     // timing (optional, with ready): recorded on the stream just before / after the wait for ready, so their elapsed
     // time is the time the stream sat idle waiting for the range's copy (null: not recorded)
     cudaEvent_t wait_begin = nullptr, wait_end = nullptr;
+    cudaEvent_t consumed = nullptr;  // last down read, before reusing a bounded slot
 };
 struct MoeRangesView {
     MoeLayerView layer;                      // weights unused
@@ -183,6 +195,9 @@ struct MoeRangesView {
     std::uint32_t* mapped_ids = nullptr;     // [capacity][top_k] scratch (with perm)
     const MoeRange* ranges = nullptr;
     std::uint32_t range_count = 0;
+    // Eager streaming: acquire one group after the preceding down was submitted.
+    std::function<MoeRange(std::uint32_t)> acquire;
+    cudaEvent_t shared_join = nullptr;
 };
 void enqueue_moe_layer_ranges(const MoeRangesView& view, cudaStream_t stream);
 

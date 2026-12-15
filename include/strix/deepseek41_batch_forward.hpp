@@ -18,6 +18,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -58,6 +59,15 @@ std::uint64_t batch_pool_storage_bytes(std::uint64_t units, const Roles& roles, 
         if (roles[l].owns_kv) bytes += units / roles[l].ratio * entry_bytes;
     return bytes;
 }
+template<class Roles, class Uses>
+    requires (!std::is_integral_v<Uses>)
+std::uint64_t batch_pool_storage_bytes(std::uint64_t units, const Roles& roles, const Uses& uses,
+                                       std::uint64_t entry_bytes) {
+    std::uint64_t bytes = 0;
+    for (std::size_t l = 0; l < uses.size(); ++l)
+        if (uses[l].kv && roles[l].owns_kv) bytes += units / roles[l].ratio * entry_bytes;
+    return bytes;
+}
 template<class Ranges, class Roles>
 std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, unsigned layers,
                                    std::uint64_t entry_bytes) {
@@ -68,9 +78,23 @@ std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, un
     }
     return bytes;
 }
+template<class Ranges, class Roles, class Uses>
+    requires (!std::is_integral_v<Uses>)
+std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, const Uses& uses,
+                                    std::uint64_t entry_bytes) {
+    std::uint64_t bytes = 0;
+    for (const auto& [begin, units] : ranges) {
+        (void)begin;
+        bytes += batch_pool_storage_bytes(units, roles, uses, entry_bytes);
+    }
+    return bytes;
+}
 
 
 struct BatchForwardOptions {
+    // Pipeline TAIL (strix/ds41-pipeline-multi-v1): first_layer > 0 loads only layers [first_layer, layers) and the
+    // head, and allocates only the live-in attention state of the cut before first_layer (strix/ds41_stage_state.hpp).
+    std::uint32_t first_layer = 0;
     std::uint32_t layers = 40;
     std::uint32_t max_positions = 4096;  // per request
     std::uint32_t slots = 8;             // requests that can hold state at once
@@ -164,10 +188,11 @@ public:
     [[nodiscard]] std::uint64_t trellis_bytes() const noexcept;
     [[nodiscard]] std::uint64_t trellis_library_bytes() const noexcept;
     // STRIX_HYBRID_ROT_LUT_PACK: what this forward's head step runs after load. "none" (no pack requested),
-    // "declined" (requested, the model's own head serves) or the bound pack's tag (its arithmetic identity '@' the
-    // first 16 hex digits of the pack content identity). The two ranks of a pair compare it at load and refuse a
-    // disagreement; a worker publishes it in its execution identity. trellis_bytes() includes the bound head's rows.
+    // "declined" (requested, the model's own head serves) or the bound pack's content-addressed head identity. The two
+    // ranks of a pair compare it at load and refuse a disagreement; a worker publishes it in its execution identity.
+    // hybrid_bytes() reports HybridDevice::device_bytes() plus any head_rows allocated solely for the hybrid head.
     [[nodiscard]] std::string hybrid_head_identity() const;
+    [[nodiscard]] std::uint64_t hybrid_bytes() const noexcept;
     BatchForward(const BatchForward&) = delete;
     BatchForward& operator=(const BatchForward&) = delete;
 
@@ -204,6 +229,12 @@ public:
     std::uint32_t sample_prefill_token(std::span<const float> logits, std::uint64_t position, TokenSampler* sampler);
     // Both ranks sample the named row of the latest step. The leader owns the sampler.
     std::uint32_t sample_decode_token(std::uint32_t row, std::uint64_t position, TokenSampler* sampler);
+    // Both ranks sample the named rows of the latest step (distinct, at most the sampled rows of one step) in ONE
+    // gather exchange, ONE decision call (the device sampler's request groups: consecutive entries of one sampler; a
+    // host-path policy decides alone) and ONE publish. Each id and draw equals sample_decode_token for that entry.
+    // count: record each decision in its sampler as sample_decode_token does; false leaves the count to the caller
+    // (a window whose kept prefix is known only afterwards, like the sampled rows of step()).
+    void sample_decode_rows(std::span<const batch_rows::SampledRow> rows, std::span<std::uint32_t> tokens, bool count);
     // Pipeline TAIL of several requests (strix/ds41-pipeline-v1, ds41_pipeline_wire.hpp): a step whose layers
     // [0, first_layer) ran elsewhere (a FRONT stage). boundaries[i] is the cut after layer first_layer - 1 of the step's
     // i-th segment (the runs of equal slots of `rows`, in order): its position, rows, tokens, the stream after that
@@ -283,6 +314,7 @@ public:
     struct Footprint {
         std::uint64_t weights = 0, state_per_slot = 0, workspace = 0, pool = 0;
         std::uint64_t trellis = 0;  // trellis sites on top of the dense weights (they stay loaded), as trellis_bytes()
+        std::uint64_t hybrid = 0;   // hybrid rot-lut overlay (HybridDevice::device_bytes() + any non-HEADOUT head_rows)
     };
     [[nodiscard]] static Footprint footprint(const std::filesystem::path& gguf, const BatchForwardOptions& options);
 

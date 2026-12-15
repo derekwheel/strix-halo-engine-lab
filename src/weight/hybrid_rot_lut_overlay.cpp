@@ -1,34 +1,41 @@
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
 
+#include "core/sha256.hpp"
+
 #include <utility>
 
 namespace strix::weight::hybrid_rot_lut {
 namespace {
 
-std::string hex16(const Digest256& d) {
+std::string hex_of(const Digest256& d, std::size_t bytes) {
     static constexpr char digits[] = "0123456789abcdef";
     std::string s;
-    for (std::size_t i = 0; i < 8U; ++i) {
+    s.reserve(bytes * 2U);
+    for (std::size_t i = 0; i < bytes; ++i) {
         s.push_back(digits[d.bytes[i] >> 4U]);
         s.push_back(digits[d.bytes[i] & 15U]);
     }
     return s;
 }
 
+std::string hex16(const Digest256& d) { return hex_of(d, 8U); }
+
 }  // namespace
 
-Overlay Overlay::open(const Family& family, const Request& request, std::string_view regime, std::ostream& log) {
+Overlay Overlay::open_impl(const Family& family, const Request& request, std::string_view regime, std::ostream* log) {
     Overlay off;
     if (!request.on()) return off;
     const auto decline = [&](profile::DeclineOrigin origin, std::string reason) {
-        static_cast<void>(profile::record_decline(decline_of(request.pack, origin, regime, std::move(reason)), log));
+        if (log != nullptr)
+            static_cast<void>(profile::record_decline(decline_of(request.pack, origin, regime, std::move(reason)), *log));
         return Overlay{};
     };
     if (family.classify == nullptr) return decline(profile::DeclineOrigin::backend, "the family declares no tensor roles");
     if (auto refusal = tier_refusal(request); !refusal.empty()) {
         // The record a family resolver writes for the same request (no regime): the two collapse in the process log.
-        static_cast<void>(profile::record_decline(
-            decline_of(request.pack, profile::DeclineOrigin::resolver, {}, std::move(refusal)), log));
+        if (log != nullptr)
+            static_cast<void>(profile::record_decline(
+                decline_of(request.pack, profile::DeclineOrigin::resolver, {}, std::move(refusal)), *log));
         return off;
     }
     if (!request.checkpoint)
@@ -49,15 +56,21 @@ Overlay Overlay::open(const Family& family, const Request& request, std::string_
     for (const auto& e : out.pack_->entries()) {
         const Site site = family.classify(e.tensor);
         const Role label = parse_role(e.coding.role);
-        const bool pair = is_rot_lut325_storage(e.storage);
+        const bool pair275 = is_rot_lut275_storage(e.storage);
+        const bool pair = is_rot_lut325_storage(e.storage) || pair275;
         if (site.role == Role::routed_expert || label == Role::routed_expert) {
-            // The routed replacement: a routed matrix of a family with a routed site, labelled routed, coded rot-lut325.
-            if (!family.routed_site || site.role != label || !pair)
+            // The routed replacement: a routed matrix of a family with a routed site for the entry's pair width,
+            // labelled routed.
+            const bool launches = pair && (pair275 ? family.routed275_site : family.routed_site);
+            if (!launches || site.role != label)
                 return decline(profile::DeclineOrigin::load,
                                e.tensor + ": routed experts keep their " + std::string(family.routed_storage) +
                                    " resident storage; the overlay admits " +
-                                   (family.routed_site ? "a routed bank as routed-expert rot-lut325 entries only"
-                                                       : "no entry for one"));
+                                   (family.routed_site && family.routed275_site
+                                        ? "a routed bank as routed-expert rot-lut325 or rot-lut275 entries only"
+                                        : family.routed_site ? "a routed bank as routed-expert rot-lut325 entries only"
+                                        : family.routed275_site ? "a routed bank as routed-expert rot-lut275 entries only"
+                                                                : "no entry for one"));
             if ((site.rows != 0U && site.rows != e.rows) || (site.columns != 0U && site.columns != e.columns))
                 return decline(profile::DeclineOrigin::load,
                                e.tensor + ": pack shape " + std::to_string(e.rows) + " x " + std::to_string(e.columns) +
@@ -65,18 +78,19 @@ Overlay Overlay::open(const Family& family, const Request& request, std::string_
             AdmittedSite admitted;
             admitted.tensor = e.tensor;
             admitted.role = admitted.family_role = Role::routed_expert;
-            admitted.bits = kRoutedBits;
+            admitted.bits = pair275 ? kRouted275Bits : kRoutedBits;
             admitted.rows = static_cast<std::uint32_t>(e.rows);
             admitted.columns = static_cast<std::uint32_t>(e.columns);
-            admitted.bound = request.routed;
+            admitted.bound = pair275 ? request.routed275 : request.routed;
             ++out.routed_sites_;
             out.routed_bound_ += admitted.bound ? 1U : 0U;
             out.sites_.push_back(std::move(admitted));
             continue;
         }
         if (pair)
-            return decline(profile::DeclineOrigin::load, e.tensor + ": a rot-lut325 entry is a routed-expert matrix; role '" +
-                                                             e.coding.role + "' has no rot-lut325 launch");
+            return decline(profile::DeclineOrigin::load,
+                           e.tensor + ": a " + std::string(pair275 ? "rot-lut275" : "rot-lut325") + " entry is a routed-expert matrix; role '" +
+                               e.coding.role + "' has no " + std::string(pair275 ? "rot-lut275" : "rot-lut325") + " launch");
         if (site.role == Role::unknown)
             return decline(profile::DeclineOrigin::load, e.tensor + ": not a matrix of " + std::string(family.name));
         // A head matrix may be coded for the drafter only; every other label must be the family's role.
@@ -109,25 +123,38 @@ Overlay Overlay::open(const Family& family, const Request& request, std::string_
     out.family_ = std::string(family.name);
     out.routed_storage_ = std::string(family.routed_storage);
     out.regime_ = std::string(regime);
-    // A selected role without a launch site in this build keeps its incumbent matrices: one record per role.
-    for (const Role role : {Role::head, Role::dense, Role::shared_expert, Role::drafter}) {
-        if ((request.roles & mask(role)) == 0U) continue;
-        bool unbound = false;
-        for (const auto& site : out.sites_) unbound = unbound || (site.role == role && !site.bound);
-        if (unbound)
+    if (log != nullptr) {
+        // A selected role without a launch site in this build keeps its incumbent matrices: one record per role.
+        for (const Role role : {Role::head, Role::dense, Role::shared_expert, Role::drafter}) {
+            if ((request.roles & mask(role)) == 0U) continue;
+            bool unbound = false;
+            for (const auto& site : out.sites_) unbound = unbound || (site.role == role && !site.bound);
+            if (unbound)
+                static_cast<void>(profile::record_decline(
+                    decline_of(std::string(role_name(role)) + "@" + out.summary_.tag, profile::DeclineOrigin::backend, regime,
+                               "role " + std::string(role_name(role)) + " has no " + std::string(family.name) +
+                                   " launch site in this build for a matrix of the pack: it stays on the incumbent storage"),
+                    *log));
+        }
+        // A selected width the pack (or the family's build) has no routed entry for: the routed banks stay, one record.
+        if ((request.routed || request.routed275) && out.routed_bound_ == 0U) {
+            const std::string width(routed_word(request));
             static_cast<void>(profile::record_decline(
-                decline_of(std::string(role_name(role)) + "@" + out.summary_.tag, profile::DeclineOrigin::backend, regime,
-                           "role " + std::string(role_name(role)) + " has no " + std::string(family.name) +
-                               " launch site in this build for a matrix of the pack: it stays on the incumbent storage"),
-                log));
+                decline_of(std::string("routed-expert@") + out.summary_.tag, profile::DeclineOrigin::load, regime,
+                           std::string(kRoutedEnv) + "=" + width + ": the pack codes no routed-expert " + width +
+                               " entry; the routed banks stay on " + out.routed_storage_),
+                *log));
+        }
     }
-    if (request.routed && out.routed_sites_ == 0U)
-        static_cast<void>(profile::record_decline(
-            decline_of(std::string("routed-expert@") + out.summary_.tag, profile::DeclineOrigin::load, regime,
-                       std::string(kRoutedEnv) + "=rot-lut325: the pack codes no routed-expert rot-lut325 entry; the routed banks stay on " +
-                           out.routed_storage_),
-            log));
     return out;
+}
+
+Overlay Overlay::open(const Family& family, const Request& request, std::string_view regime, std::ostream& log) {
+    return open_impl(family, request, regime, &log);
+}
+
+Overlay Overlay::probe(const Family& family, const Request& request) {
+    return open_impl(family, request, {}, nullptr);
 }
 
 const AdmittedSite* Overlay::find(std::string_view tensor) const noexcept {
@@ -151,6 +178,21 @@ Status Overlay::bind_tiles(const AdmittedSite& site, rot_lut::PackTiles& out) co
     if (!pack_) return {Error::malformed, "hybrid rot-lut overlay is off"};
     return rot_lut::bind_tiles(*pack_, site.tensor, out);
 }
+Status Overlay::bind_tiles(const AdmittedSite& site, rot_lut::PackTiles275& out) const {
+    if (!pack_) return {Error::malformed, "hybrid rot-lut overlay is off"};
+    return rot_lut::bind_tiles(*pack_, site.tensor, out);
+}
+
+std::string Overlay::content_hex() const {
+    if (!pack_) return {};
+    return hex_of(pack_->identity(), pack_->identity().bytes.size());
+}
+
+Digest256 effective_head_digest(std::string_view identity) {
+    strix::core::Sha256 h;
+    h.update(identity.data(), identity.size());
+    return {h.finish()};
+}
 
 std::string Overlay::describe() const {
     if (!on()) return "hybrid_rot_lut off";
@@ -165,9 +207,13 @@ std::string Overlay::describe() const {
                (s.bound ? "bound" : "incumbent") + ")";
         first = false;
     }
-    if (routed_sites_ != 0U)
-        out += (first ? "" : ",") + std::string("routed-expert:") + std::to_string(routed_sites_) + " matrices(rot-lut325," +
+    if (routed_sites_ != 0U) {
+        std::size_t narrow = 0;
+        for (const auto& s : sites_) narrow += s.role == Role::routed_expert && s.bits == kRouted275Bits ? 1U : 0U;
+        const char* form = narrow == 0U ? "rot-lut325" : narrow == routed_sites_ ? "rot-lut275" : "rot-lut275+325";
+        out += (first ? "" : ",") + std::string("routed-expert:") + std::to_string(routed_sites_) + " matrices(" + form + "," +
                std::to_string(routed_bound_) + " bound)";
+    }
     return out;
 }
 

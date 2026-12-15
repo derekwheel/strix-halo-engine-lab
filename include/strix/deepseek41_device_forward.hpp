@@ -215,10 +215,15 @@ public:
     // it grows): a pipeline TAIL receives each STEP payload here, so the boundary uploads read pinned memory directly.
     [[nodiscard]] std::span<std::uint8_t> receive_buffer(std::size_t bytes);
     [[nodiscard]] std::uint64_t weight_bytes() const noexcept;
+    // The routed experts run the two-rank partition (ds41-expert-tp2-i1152-v1) in this forward: its numerical identity.
+    [[nodiscard]] bool expert_tp() const noexcept;
     // Tensors packed to CB4 at load (cb4_overlay) and their device bytes.
     [[nodiscard]] std::size_t cb4_tensors() const noexcept;
     // The weight overlay's description line (empty without one).
     [[nodiscard]] std::string overlay_description() const;
+    // STRIX_HYBRID_ROT_LUT_PACK: post-load effective head identity ("none", "declined", or the bound pack's
+    // content-addressed head identity). Agreed across ranks at load before any cross-slice argmax.
+    [[nodiscard]] std::string hybrid_head_identity() const;
     // The exact storage forms in use: "packed sites N, BF16 routers N, F8 rows N".
     [[nodiscard]] std::string storage_description() const;
     // Device logits of the last step, [row][vocab] on stream(); with world 2 only this rank's vocabulary slice is valid.

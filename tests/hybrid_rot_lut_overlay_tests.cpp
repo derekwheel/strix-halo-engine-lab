@@ -7,9 +7,12 @@
 #include "strix/ds41_hybrid_rot_lut.hpp"
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
 #include "strix/weight/pack_source.hpp"
+#include "strix/weight/rot_lut_auto_plan.hpp"
 #include "strix/weight/rot_lut_pack_build.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -120,6 +123,11 @@ wei::Digest256 write_pack(const std::string& path, const wei::Digest256& checkpo
             rl::build::add_matrix(writer, e.tensor, e.role, m.digest, {}, rl::build::code_pair_matrix(w, m.rows, m.columns));
             continue;
         }
+        if (e.bits == rl::kPair275Bits) {  // the same as rot-lut275 tiles
+            rl::build::add_matrix(writer, e.tensor, e.role, m.digest, {},
+                                  rl::build::code_plain_pair_matrix<rl::build::PairFormat275>(w, m.rows, m.columns));
+            continue;
+        }
         rl::build::Recipe recipe;
         recipe.bits = e.bits;
         recipe.threads = 1;
@@ -197,6 +205,17 @@ void test_request() {
         env[hy::kRoutedEnv] = "off";
         check(!hy::request_from(lookup(env)).routed, "routed replacement off by word");
         check(bad(hy::kRoutedEnv, "rot-lut4") && bad(hy::kRoutedEnv, "1"), "unknown routed forms refused");
+        env[hy::kRoutedEnv] = "rot-lut275";
+        check(hy::request_from(lookup(env)).routed275 && !hy::request_from(lookup(env)).routed, "the 2.75-bit routed replacement is its own word");
+        for (const char* mixed_word : {"rot-lut275+325", "rot-lut325+275", "auto"}) {
+            env[hy::kRoutedEnv] = mixed_word;
+            const hy::Request mr = hy::request_from(lookup(env));
+            check(mr.routed && mr.routed275 && hy::routed_word(mr) == "rot-lut275+325",
+                  std::string("mixed routed selector word: ") + mixed_word);
+        }
+        check(hy::routed_word(false, false) == "off" && hy::routed_word(true, false) == "rot-lut325" &&
+                  hy::routed_word(false, true) == "rot-lut275" && hy::routed_word(true, true) == "rot-lut275+325",
+              "routed_word covers all four routed combinations");
         const Env alone{{hy::kRoutedEnv, "rot-lut325"}};
         check(throws_invalid([&] { (void)hy::request_from(lookup(alone)); }), "the routed switch without the pack is refused by name");
     }
@@ -778,10 +797,302 @@ void test_routed(const std::string& dir, const wei::Digest256& checkpoint) {
         const Opened o = open(routed_family, r);
         check(o.overlay.on() && o.log.find("codes no routed-expert rot-lut325 entry") != std::string::npos,
               "routed: the switch on a pack without routed entries is one decline record");
+        r.routed275 = true;
+        const Opened o_mixed = open(routed_family, r);
+        check(o_mixed.overlay.on() && o_mixed.log.find("codes no routed-expert rot-lut275+325 entry") != std::string::npos,
+              "routed: mixed selector on a pack without routed entries names rot-lut275+325");
     }
 }
 
 // GLM routed plan: which layers a pack replaces, and the rank bank geometry (host rule of the engine's plan-time skip).
+// DeepSeek-V4.1 routed binding (strix/ds41_hybrid_rot_lut.hpp): names, plan and host reference on both pair widths.
+// The serving family (kFamily) declares no routed site and refuses the same pack.
+void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) {
+    namespace ds = strix::ds41::hybrid_rot_lut;
+    check(!ds::kFamily.routed_site && !ds::kFamily.routed275_site, "ds41: the serving family declares no routed site");
+    check(ds::kRoutedFamily.routed_site && ds::kRoutedFamily.routed275_site && ds::kRoutedFamily.head_serves == ds::kFamily.head_serves,
+          "ds41: the routed family reads both pair widths and serves the same head");
+    const auto a = ds::parse_routed("blk.7.ffn_up_exps.weight#19");
+    const auto b = ds::parse_routed("layers.42.ffn.experts.255.w2.weight");
+    const auto c = ds::parse_routed("layers.0.ffn.experts.3.w3");
+    check(a && a->layer == 7U && a->expert == 19U && a->matrix == 1U, "ds41 routed name: a member of a GGUF bank");
+    check(b && b->layer == 42U && b->expert == 255U && b->matrix == 2U && c && c->expert == 3U && c->matrix == 1U,
+          "ds41 routed name: released tensors (w1 gate, w3 up, w2 down)");
+    check(!ds::parse_routed("blk.7.ffn_up_exps.weight") && !ds::parse_routed("blk.7.ffn_up_shexp.weight#1") &&
+              !ds::parse_routed("layers.0.ffn.shared_experts.w1.weight") && !ds::parse_routed("layers.0.ffn.experts.x.w1.weight") &&
+              !ds::parse_routed("layers.0.ffn.experts.3.w4.weight") && !ds::parse_routed("layers.0.attn.wq_a.weight") &&
+              !ds::parse_routed("output.weight"),
+          "ds41 routed name: other tensors are not routed matrices");
+    using Role = hy::Role;
+    check(ds::classify("blk.7.ffn_gate_exps.weight#0").role == Role::routed_expert && ds::classify("layers.1.ffn.experts.0.w1.weight").role == Role::routed_expert &&
+              ds::classify("layers.1.ffn.shared_experts.w2.weight").role == Role::shared_expert && ds::classify("layers.1.attn.wkv.weight").role == Role::dense &&
+              ds::classify("output.weight").role == Role::head && ds::classify("lm_head.weight").role == Role::head &&
+              ds::classify("head.weight").role == Role::head && ds::classify("blk.3.attn_q.weight").role == Role::dense &&
+              ds::classify("layers.2.indexer.wq_b.weight").role == Role::dense &&
+              ds::classify("layers.2.attn.indexer.wk.weight").role == Role::dense &&
+              ds::classify("layers.2.indexer.weights_proj.weight").role == Role::dense &&
+              ds::classify("layers.1.attn_norm.weight").role == Role::unknown &&
+              ds::classify("layers.2.indexer.k_norm.weight").role == Role::unknown &&
+              ds::classify("layers.2.indexer.index_kpool_compress_ape.weight").role == Role::unknown &&
+              ds::classify("layers.2.attn.sinks.weight").role == Role::unknown &&
+              ds::classify("layers.1.ffn.gate.weight").role == Role::unknown &&
+              ds::classify("blk.3.attn_q.weight#1").role == Role::unknown,
+          "ds41 classify: both namings (including lm_head, head and indexer)");
+    check(ds::routed_identity(hy::kRoutedBits) == ds::kRoutedIdentity325 && ds::routed_identity(hy::kRouted275Bits) == ds::kRoutedIdentity275 &&
+              ds::routed_identity(6U).empty(),
+          "ds41 routed identities by width");
+
+    // A rank's banks: whole experts of its range. 2048 weights per tile: 832 bytes at 3.25 bit, 704 at 2.75.
+    const auto g325 = ds::routed_geometry<strix::core::rot_lut325::Shape>(4096U, 2048U, 128U, 256U);
+    const auto g275 = ds::routed_geometry<strix::core::rot_lut275::Shape>(4096U, 2048U, 128U, 256U);
+    const std::uint64_t weights = 3ULL * 4096U * 2048U * 128U;
+    check(g325.valid() && g275.valid() && g325.bank_bytes() == weights / 2048U * 832U && g275.bank_bytes() == weights / 2048U * 704U &&
+              g275.wide == strix::core::rot_lut275::Shape{2048U, 4096U, 128U} && g275.down == strix::core::rot_lut275::Shape{4096U, 2048U, 128U},
+          "ds41 routed geometry: exact bytes of a rank's banks");
+    check(!ds::routed_geometry<strix::core::rot_lut275::Shape>(4096U, 2048U, 8U, 8U).valid(), "ds41 routed geometry: an empty range is no bank");
+    // Expert-TP2 (STRIX_DS41_EXPERT_TP=1): DS41 full dimensions H = 5120, I = 2304, E = 384 -> I/2 = 1152 = 18 * 64.
+    const auto tp325_r0 = ds::routed_geometry_tp<strix::core::rot_lut325::Shape>(5120U, 2304U, 384U, 2U, 0U);
+    const auto tp325_r1 = ds::routed_geometry_tp<strix::core::rot_lut325::Shape>(5120U, 2304U, 384U, 2U, 1U);
+    const auto tp275_r0 = ds::routed_geometry<strix::core::rot_lut275::Shape>(5120U, 2304U, 384U, 0U, 384U, 2U, 0U, true);
+    const auto tp275_r1 = ds::routed_geometry<strix::core::rot_lut275::Shape>(5120U, 2304U, 384U, 0U, 384U, 2U, 1U, true);
+    const auto ep275_r0 = ds::routed_geometry<strix::core::rot_lut275::Shape>(5120U, 2304U, 384U, 0U, 192U, 2U, 0U, false);
+    const std::uint64_t tp_weights = 3ULL * 5120U * 1152U * 384U;
+    check(tp325_r0.valid() && tp325_r1.valid() && tp325_r0.is_expert_tp() && tp325_r1.is_expert_tp() &&
+              tp325_r0.wide == strix::core::rot_lut325::Shape{1152U, 5120U, 384U} &&
+              tp325_r0.down == strix::core::rot_lut325::Shape{5120U, 1152U, 384U} &&
+              tp325_r0.inter_first == 0U && tp325_r1.inter_first == 1152U && tp325_r0.inter_width == 1152U &&
+              tp325_r0.inter_first_group() == 0U && tp325_r1.inter_first_group() == 18U && tp325_r0.inter_groups() == 18U &&
+              tp325_r0.experts() == 384U && tp325_r0.bank_bytes() == tp_weights / 2048U * 832U,
+          "ds41 routed geometry: Expert-TP2 rot-lut325 exact slice (I/2 = 1152 = 18 * 64)");
+    check(tp275_r0.valid() && tp275_r1.valid() && tp275_r0.is_expert_tp() && !ep275_r0.is_expert_tp() &&
+              tp275_r0.wide == strix::core::rot_lut275::Shape{1152U, 5120U, 384U} &&
+              tp275_r0.down == strix::core::rot_lut275::Shape{5120U, 1152U, 384U} &&
+              tp275_r0.bank_bytes() == tp_weights / 2048U * 704U && tp275_r0.bank_bytes() == ep275_r0.bank_bytes(),
+          "ds41 routed geometry: Expert-TP2 rot-lut275 matches EP per-rank residency");
+    check(!ds::routed_geometry_tp<strix::core::rot_lut275::Shape>(5120U, 2304U, 384U, 0U, 0U).valid() &&
+              !ds::routed_geometry_tp<strix::core::rot_lut275::Shape>(5120U, 2304U, 384U, 2U, 2U).valid() &&
+              !ds::routed_geometry_tp<strix::core::rot_lut275::Shape>(5120U, 64U, 384U, 2U, 0U).valid() &&
+              !ds::routed_geometry<strix::core::rot_lut275::Shape>(5120U, 2304U, 384U, 0U, 385U, 2U, 0U, false).valid(),
+          "ds41 routed geometry: invalid TP2 / EP partitions are refused");
+
+    // Small scale: 2 experts, hidden 128, expert width 64. Layer 0 at 2.75 bit, layer 1 at 3.25, layer 2 mixes widths.
+    const unsigned experts = 2U, hidden = 128U, width = 64U, layers = 3U;
+    const auto name = [](unsigned layer, unsigned expert, unsigned matrix) {
+        return "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + "." + std::string(ds::kRoutedTensorNames[matrix]) + ".weight";
+    };
+    std::vector<Entry> entries{{"output.weight", "head", 6U, 16U, 512U}};
+    for (unsigned l = 0; l < layers; ++l)
+        for (unsigned e = 0; e < experts; ++e)
+            for (unsigned m = 0; m < 3U; ++m) {
+                const unsigned bits = l == 0U || (l == 2U && e == 1U) ? rl::kPair275Bits : rl::kPairBits;
+                entries.push_back({name(l, e, m), "routed-expert", bits, m != 2U ? width : hidden, m != 2U ? hidden : width});
+            }
+    const std::string path = dir + "/ds41-routed.rotlut-pack";
+    (void)write_pack(path, checkpoint, entries);
+    const hy::Request off = request_for(path, checkpoint, hy::Tier::turbo);
+    check(declined(open(ds::kFamily, off), "routed experts keep their") && !open(ds::kFamily, off).overlay.on(),
+          "ds41: the serving family refuses a pack that codes a routed bank");
+    const Opened unselected = open(ds::kRoutedFamily, off);
+    check(unselected.overlay.on() && unselected.overlay.routed_sites() == 18U && unselected.overlay.routed_bound() == 0U &&
+              unselected.overlay.summary().lut275_entries == 9U && unselected.overlay.summary().lut325_entries == 9U &&
+              unselected.overlay.summary().first_gate == "turbo",
+          "ds41 routed: both widths are admitted unbound without the switch");
+    check(ds::plan_routed(unselected.overlay.sites(), layers, experts, hidden, width).replaced == 0U, "ds41 routed: nothing is replaced without the switch");
+    check(unselected.overlay.describe().find("routed-expert:18 matrices(rot-lut275+325,0 bound)") != std::string::npos, "ds41 routed: describe names both widths");
+
+    hy::Request narrow = off;
+    narrow.routed275 = true;
+    const Opened n = open(ds::kRoutedFamily, narrow);
+    const auto plan275 = ds::plan_routed(n.overlay.sites(), layers, experts, hidden, width);
+    check(n.overlay.routed_bound() == 9U && plan275.replaced == 1U && plan275.replaces(0U) && plan275.width(0U) == hy::kRouted275Bits &&
+              !plan275.replaces(1U) && !plan275.replaces(2U) && plan275.declines.size() == 2U,
+          "ds41 routed: rot-lut275 binds the 2.75-bit layer only");
+    hy::Request wide = off;
+    wide.routed = true;
+    const Opened w = open(ds::kRoutedFamily, wide);
+    const auto plan325 = ds::plan_routed(w.overlay.sites(), layers, experts, hidden, width);
+    check(w.overlay.routed_bound() == 9U && plan325.replaced == 1U && plan325.replaces(1U) && plan325.width(1U) == hy::kRoutedBits &&
+              !plan325.replaces(0U) && plan325.width(0U) == 0U,
+          "ds41 routed: rot-lut325 binds the 3.25-bit layer only");
+    {
+        // Both widths bound at once through the runtime selector (rot-lut275+325 / auto): layer 0 binds 275, layer 1
+        // binds 325, and layer 2 mixes widths within a single layer so it keeps its incumbent bank.
+        for (const char* word : {"rot-lut275+325", "auto"}) {
+            const Env env{{hy::kPackEnv, path}, {hy::kCheckpointEnv, hex(checkpoint)}, {hy::kRoutedEnv, word}, {hy::kTierEnv, "turbo"}};
+            const hy::Resolution res = hy::resolve(ds::kRoutedFamily, lookup(env), profile::Name::turbo, false);
+            check(res.request.routed && res.request.routed275 &&
+                      hy::describe(ds::kRoutedFamily, res).find("routed=rot-lut275+325 (requested; in place of ") != std::string::npos,
+                  std::string("ds41 routed describe names rot-lut275+325 for ") + word);
+            const hy::Resolution glm_res = hy::resolve(strix::glm::hybrid_rot_lut::kFamily, lookup(env), profile::Name::turbo, false);
+            check(hy::describe(strix::glm::hybrid_rot_lut::kFamily, glm_res).find("routed=rot-lut325 (requested; in place of ") != std::string::npos,
+                  std::string("glm routed describe caps to supported rot-lut325 for ") + word);
+            const Opened mixed = open(ds::kRoutedFamily, res.request);
+            const auto both = ds::plan_routed(mixed.overlay.sites(), layers, experts, hidden, width);
+            check(mixed.overlay.on() && mixed.overlay.routed_bound() == 18U &&
+                      mixed.overlay.describe().find("routed-expert:18 matrices(rot-lut275+325,18 bound)") != std::string::npos &&
+                      both.replaced == 2U && both.replaces(0U) && both.width(0U) == hy::kRouted275Bits &&
+                      both.replaces(1U) && both.width(1U) == hy::kRoutedBits && !both.replaces(2U) && both.declines.size() == 1U &&
+                      both.declines[0].find("mixes the pair widths") != std::string::npos,
+                  std::string("ds41 routed (") + word + "): mixed pack replaces 275 and 325 layers cleanly and declines mixed-within-layer");
+            check(ds::plan_routed(mixed.overlay.sites(), 1U, experts, hidden, width).replaced == 1U &&
+                      ds::plan_routed(mixed.overlay.sites(), layers, experts + 1U, hidden, width).replaced == 0U,
+                  "ds41 routed: layers outside the target and incomplete banks are not replaced");
+        }
+    }
+    hy::Request exact = narrow;
+    exact.tier = hy::Tier::exact;
+    hy::Request fast = narrow;
+    fast.tier = hy::Tier::fast;
+    check(!open(ds::kRoutedFamily, exact).overlay.on() && !open(ds::kRoutedFamily, fast).overlay.on(), "ds41 routed: EXACT and FAST refuse the pack");
+
+    // Host reference on the layer-0 (2.75 bit) and layer-1 (3.25 bit) banks, assembled from the pack as a rank would.
+    const auto run = [&]<class Tiles, class Pair>(const Opened& opened, const hy::RoutedPlan& plan, unsigned layer, Pair, const char* what) {
+        using Shape = decltype(Tiles{}.shape);
+        const Shape wide_shape{width, hidden, experts}, down_shape{hidden, width, experts};
+        std::array<std::vector<std::uint8_t>, 3> bank;
+        std::array<std::vector<float>, 3> dense;  // decoded weights [experts][rows][columns]
+        bool bound = plan.replaces(layer);
+        for (unsigned m = 0; m < 3U && bound; ++m) {
+            const Shape shape = m != 2U ? wide_shape : down_shape;
+            bank[m].resize(shape.bytes());
+            dense[m].resize(shape.weights());
+            for (unsigned e = 0; e < experts; ++e) {
+                Tiles tiles;
+                bound = bound && static_cast<bool>(opened.overlay.bind_tiles(*plan.layers[layer][e * 3U + m], tiles));
+                if (!bound) break;
+                Pair::window(tiles.view(), 0U, 0U, shape.rows, 0U, shape.groups(), shape,
+                             std::span(bank[m]).subspan(e * (shape.bytes() / experts), shape.bytes() / experts));
+            }
+        }
+        check(bound, std::string(what) + ": the banks of a replaced layer bind");
+        if (!bound) return;
+        const auto gate = Pair::open(bank[0]), up = Pair::open(bank[1]), down = Pair::open(bank[2]);
+        const unsigned rows = 3U, top = 2U;
+        std::mt19937 rng(77U + layer);
+        std::normal_distribution<float> dist(0.0F, 60.0F);
+        std::vector<float> x(std::size_t{rows} * hidden);
+        for (auto& v : x) v = dist(rng);
+        const std::vector<std::uint32_t> ids{0U, 1U, 1U, 0U, 1U, 1U};
+        std::vector<float> raw(ids.size() * hidden), loose(raw.size()), one(hidden);
+        ds::routed_reference(gate, up, down, x, rows, ids, top, 10.0F, raw);
+        // Every slot depends on its own row and expert only.
+        bool independent = true;
+        for (std::size_t slot = 0; slot < ids.size(); ++slot) {
+            const std::uint32_t id[1] = {ids[slot]};
+            ds::routed_reference(gate, up, down, std::span<const float>(x).subspan((slot / top) * hidden, hidden), 1U, id, 1U, 10.0F, one);
+            independent = independent && std::memcmp(one.data(), raw.data() + slot * hidden, hidden * sizeof(float)) == 0;
+        }
+        check(independent, std::string(what) + ": a slot is the single-row statement of its row and expert, bit for bit");
+        // The clamp is the family's: a looser limit changes the window on inputs that reach it.
+        ds::routed_reference(gate, up, down, x, rows, ids, top, 1.0e30F, loose);
+        check(std::memcmp(loose.data(), raw.data(), raw.size() * sizeof(float)) != 0, std::string(what) + ": the SwiGLU clamp acts");
+        // Against the FP32 products of the decoded weights (the integer walk codes the inputs to 8 bits per group).
+        double num = 0.0, den = 0.0;
+        std::vector<float> g(width), u(width), y(hidden);
+        for (std::size_t slot = 0; slot < ids.size(); ++slot) {
+            const auto row = std::span<const float>(x).subspan((slot / top) * hidden, hidden);
+            Pair::gemv(gate, row, g, ids[slot]);
+            Pair::gemv(up, row, u, ids[slot]);
+            for (unsigned i = 0; i < width; ++i) g[i] = strix::moe::declared_math::swiglu_clamped(g[i], u[i], 10.0F);
+            Pair::gemv(down, g, y, ids[slot]);
+            for (unsigned i = 0; i < hidden; ++i) {
+                const double d = static_cast<double>(raw[slot * hidden + i]) - static_cast<double>(y[i]);
+                num += d * d;
+                den += static_cast<double>(y[i]) * static_cast<double>(y[i]);
+            }
+        }
+        const double rel = den > 0.0 ? std::sqrt(num / den) : 1.0;
+        check(rel < 0.08, std::string(what) + ": integer window against the FP32 products, relative error " + std::to_string(rel));
+        std::vector<std::uint32_t> bad = ids;
+        bad[3] = experts;
+        bool threw = false;
+        try {
+            ds::routed_reference(gate, up, down, x, rows, bad, top, 10.0F, raw);
+        } catch (const std::out_of_range&) {
+            threw = true;
+        }
+        check(threw, std::string(what) + ": an expert outside the bank is refused");
+    };
+    struct P325 {
+        static auto open(std::span<const std::uint8_t> b) { return strix::core::rot_lut325::View::open(b); }
+        static void window(strix::core::rot_lut325::View v, unsigned e, unsigned r0, unsigned r, unsigned g0, unsigned g,
+                           strix::core::rot_lut325::Shape bank, std::span<std::uint8_t> out) {
+            strix::core::rot_lut325::window(v, e, r0, r, g0, g, bank, out);
+        }
+        static void gemv(strix::core::rot_lut325::View m, std::span<const float> x, std::span<float> y, unsigned e) {
+            strix::core::rot_lut325::gemv(m, x, 1U, y, e);
+        }
+    };
+    struct P275 {
+        static auto open(std::span<const std::uint8_t> b) { return strix::core::rot_lut275::View::open(b); }
+        static void window(strix::core::rot_lut275::View v, unsigned e, unsigned r0, unsigned r, unsigned g0, unsigned g,
+                           strix::core::rot_lut275::Shape bank, std::span<std::uint8_t> out) {
+            strix::core::rot_lut275::window(v, e, r0, r, g0, g, bank, out);
+        }
+        static void gemv(strix::core::rot_lut275::View m, std::span<const float> x, std::span<float> y, unsigned e) {
+            strix::core::rot_lut275::gemv(m, x, 1U, y, e);
+        }
+    };
+    run.template operator()<rl::PackTiles275, P275>(n, plan275, 0U, P275{}, "ds41 routed rot-lut275");
+    run.template operator()<rl::PackTiles, P325>(w, plan325, 1U, P325{}, "ds41 routed rot-lut325");
+
+    // Expert-TP2 slicing + host reference check on both pair widths: rank 0 + rank 1 partials sum bit-identically
+    // to full-width evaluation when each rank holds one 64-group slice (down lanes = 2 -> lane0 + lane1).
+    const auto check_tp2_slice = [&]<class Pair>(Pair, const char* what) {
+        using Shape = decltype(Pair::shape(0U, 0U, 0U));
+        constexpr unsigned kH = 128U, kI = 128U, kE = 2U, kRows = 2U, kTop = 2U;
+        const auto g_full = ds::routed_geometry<Shape>(kH, kI, 0U, kE);
+        const auto g_r0 = ds::routed_geometry_tp<Shape>(kH, kI, kE, 2U, 0U);
+        const auto g_r1 = ds::routed_geometry_tp<Shape>(kH, kI, kE, 2U, 1U);
+        check(g_full.valid() && g_r0.valid() && g_r1.valid(), std::string(what) + ": TP2 test geometry");
+        std::mt19937 rng(313U);
+        std::normal_distribution<float> dist(0.0F, 1.0F);
+        std::array<std::vector<std::uint8_t>, 3> full_bank, r0_bank, r1_bank;
+        for (unsigned m = 0; m < 3U; ++m) {
+            const bool is_wide = m != 2U;
+            const Shape sf = is_wide ? g_full.wide : g_full.down;
+            const Shape s0 = is_wide ? g_r0.wide : g_r0.down;
+            full_bank[m].resize(sf.bytes());
+            r0_bank[m].resize(s0.bytes());
+            r1_bank[m].resize(s0.bytes());
+            for (unsigned e = 0; e < kE; ++e) {
+                std::vector<float> mat_w(std::size_t{sf.rows} * sf.columns);
+                for (auto& v : mat_w) v = dist(rng);
+                const auto img = Pair::pack(Shape{sf.rows, sf.columns, 1U}, mat_w);
+                const auto view = Pair::open(Pair::bytes(img));
+                ds::slice_routed_matrix(view, g_full, m, std::span(full_bank[m]).subspan(e * (sf.bytes() / kE), sf.bytes() / kE));
+                ds::slice_routed_matrix(view, g_r0, m, std::span(r0_bank[m]).subspan(e * (s0.bytes() / kE), s0.bytes() / kE));
+                ds::slice_routed_matrix(view, g_r1, m, std::span(r1_bank[m]).subspan(e * (s0.bytes() / kE), s0.bytes() / kE));
+            }
+        }
+        std::vector<float> x(std::size_t{kRows} * kH);
+        for (auto& v : x) v = dist(rng) * 8.0F;
+        const std::vector<std::uint32_t> ids{0U, 1U, 1U, 0U};
+        std::vector<float> y_full(ids.size() * kH), y_r0(ids.size() * kH), y_r1(ids.size() * kH);
+        ds::routed_reference(Pair::open(full_bank[0]), Pair::open(full_bank[1]), Pair::open(full_bank[2]), x, kRows, ids, kTop, 10.0F, y_full);
+        ds::routed_reference(Pair::open(r0_bank[0]), Pair::open(r0_bank[1]), Pair::open(r0_bank[2]), x, kRows, ids, kTop, 10.0F, y_r0);
+        ds::routed_reference(Pair::open(r1_bank[0]), Pair::open(r1_bank[1]), Pair::open(r1_bank[2]), x, kRows, ids, kTop, 10.0F, y_r1);
+        std::vector<float> y_sum(ids.size() * kH);
+        for (std::size_t i = 0; i < y_sum.size(); ++i) y_sum[i] = y_r0[i] + y_r1[i];
+        check(std::memcmp(y_full.data(), y_sum.data(), y_full.size() * sizeof(float)) == 0,
+              std::string(what) + ": Expert-TP2 rank0 + rank1 partials match full-width routed_reference bit for bit");
+    };
+    struct S325 {
+        static auto shape(unsigned r, unsigned c, unsigned e) { return strix::core::rot_lut325::Shape{r, c, e}; }
+        static auto pack(strix::core::rot_lut325::Shape s, std::span<const float> w) { return strix::core::rot_lut325::pack(s, w); }
+        static auto bytes(const strix::core::rot_lut325::Image& i) { return strix::core::rot_lut325::bytes(i); }
+        static auto open(std::span<const std::uint8_t> b) { return strix::core::rot_lut325::View::open(b); }
+    };
+    struct S275 {
+        static auto shape(unsigned r, unsigned c, unsigned e) { return strix::core::rot_lut275::Shape{r, c, e}; }
+        static auto pack(strix::core::rot_lut275::Shape s, std::span<const float> w) { return strix::core::rot_lut275::pack(s, w); }
+        static auto bytes(const strix::core::rot_lut275::Image& i) { return strix::core::rot_lut275::bytes(i); }
+        static auto open(std::span<const std::uint8_t> b) { return strix::core::rot_lut275::View::open(b); }
+    };
+    check_tp2_slice(S275{}, "ds41 tp2 rot-lut275");
+    check_tp2_slice(S325{}, "ds41 tp2 rot-lut325");
+}
+
 void test_glm_routed_plan() {
     namespace glm = strix::glm::hybrid_rot_lut;
     check(glm::kFamily.routed_site, "glm: the family has a routed launch site");
@@ -857,6 +1168,275 @@ void test_glm_routed_plan() {
     check(!glm::plan_routed(sites, 3U, 3U, 45U, experts, hidden, width).replaces(3U), "glm routed plan: a layer the run does not hold");
 }
 
+// Auto-planned packs for DS41, GLM and MiniMax preserve exact overlay roles (shared-expert, drafter, routed-expert)
+// so Overlay::open admits them without declining on role mismatch.
+void test_auto_plan_hybrid_roles(const std::string& dir) {
+    namespace ap = strix::weight::rot_lut::auto_plan;
+    namespace ds = strix::ds41::hybrid_rot_lut;
+    namespace glm = strix::glm::hybrid_rot_lut;
+    namespace mm = strix::minimax::hybrid_rot_lut;
+
+    const auto write_st = [&](const std::string& path, const std::vector<std::pair<std::string, const SourceMatrix*>>& tensors) {
+        std::string header = "{";
+        std::size_t offset = 0;
+        for (const auto& [name, m] : tensors) {
+            if (header.size() > 1U) header += ",";
+            header += "\"" + name + "\":{\"dtype\":\"BF16\",\"shape\":[" + std::to_string(m->rows) + "," +
+                      std::to_string(m->columns) + "],\"data_offsets\":[" + std::to_string(offset) + "," +
+                      std::to_string(offset + m->bf16.size()) + "]}";
+            offset += m->bf16.size();
+        }
+        header += "}";
+        while (header.size() % 8U != 0U) header += ' ';
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        check(f != nullptr, "auto plan fixture open");
+        if (!f) return;
+        const std::uint64_t len = header.size();
+        unsigned char pre[8];
+        for (unsigned i = 0; i < 8U; ++i) pre[i] = static_cast<unsigned char>((len >> (8U * i)) & 0xffU);
+        bool ok = std::fwrite(pre, 1, 8, f) == 8U && std::fwrite(header.data(), 1, header.size(), f) == header.size();
+        for (const auto& [name, m] : tensors)
+            ok = ok && std::fwrite(m->bf16.data(), 1, m->bf16.size(), f) == m->bf16.size();
+        ok = std::fclose(f) == 0 && ok;
+        check(ok, "auto plan fixture write");
+    };
+
+    const SourceMatrix m = make_source(16U, 256U, 91U);
+    const auto check_family = [&](const std::string& tag, const hy::Family& family, const std::vector<std::string>& tensors,
+                                  ap::Mix mix, bool include_routed) {
+        std::vector<std::pair<std::string, const SourceMatrix*>> items;
+        for (const auto& t : tensors) items.emplace_back(t, &m);
+        const std::string ckpt_path = dir + "/auto-" + tag + ".safetensors";
+        write_st(ckpt_path, items);
+        wei::PackCheckpoint ckpt;
+        check(static_cast<bool>(wei::PackCheckpoint::open(ckpt_path, ckpt)), tag + ": open fixture");
+        wei::Digest256 ckpt_digest{};
+        check(static_cast<bool>(ckpt.digest(ckpt_digest)), tag + ": digest fixture");
+
+        ap::Options opts;
+        opts.mix = mix;
+        const ap::Plan plan = ap::make(ckpt,
+                                       ap::RoleClassifier([&](std::string_view tensor) {
+                                           return ap::hybrid_classification(family.classify(tensor).role);
+                                       }),
+                                       opts);
+        check(plan.lines.size() == tensors.size() && plan.skipped.empty(), tag + ": every tensor planned");
+
+        std::vector<Entry> entries;
+        for (const auto& line : plan.lines) {
+            const hy::Role expected = family.classify(line.tensor).role;
+            check(line.role == hy::role_name(expected),
+                  tag + ": plan role for " + line.tensor + " is '" + line.role + "', expected '" +
+                      std::string(hy::role_name(expected)) + "'");
+            if (!include_routed && expected == hy::Role::routed_expert) continue;
+            entries.push_back({line.tensor, line.role, line.bits, static_cast<std::size_t>(line.rows),
+                               static_cast<std::size_t>(line.columns)});
+        }
+        const std::string pack_path = dir + "/auto-" + tag + ".rotlut-pack";
+        (void)write_pack(pack_path, ckpt_digest, entries);
+        hy::Request req = request_for(pack_path, ckpt_digest, hy::Tier::turbo);
+        if (include_routed) req.routed = (mix == ap::Mix::lut325_6), req.routed275 = (mix == ap::Mix::lut275_6);
+        const Opened opened = open(family, req);
+        check(opened.overlay.on() && opened.overlay.sites().size() == entries.size(),
+              tag + ": Overlay::open admits the auto-planned pack without role mismatch: " + opened.log);
+        for (const auto& e : entries) {
+            const hy::AdmittedSite* site = opened.overlay.find(e.tensor);
+            check(site != nullptr && site->role == family.classify(e.tensor).role,
+                  tag + ": admitted site keeps family role for " + e.tensor);
+        }
+    };
+
+    // DS41 (GGUF names: head, dense, shared-expert).
+    check_family("ds41-gguf", ds::kFamily,
+                 {"output.weight", "blk.0.attn_q_a.weight", "blk.0.ffn_gate_shexp.weight", "blk.0.ffn_down_shexp.weight"},
+                 ap::Mix::lut6, false);
+    // DS41 (released safetensors names: lm_head, attn, indexer, shared_experts, routed experts 275).
+    check_family("ds41-safetensors", ds::kRoutedFamily,
+                 {"lm_head.weight", "layers.0.attn.wq_a.weight", "layers.2.indexer.wq_b.weight",
+                  "layers.0.ffn.shared_experts.w1.weight", "layers.0.ffn.experts.0.w1.weight"},
+                 ap::Mix::lut275_6, true);
+    // GLM (module names: head, dense, shared-expert, MTP layer-45 drafter, routed-expert 325).
+    check_family("glm", glm::kFamily,
+                 {"lm_head.weight", "model.language_model.layers.3.self_attn.q_proj.weight",
+                  "model.language_model.layers.9.mlp.shared_experts.gate_proj.weight",
+                  "model.language_model.layers.45.self_attn.q_proj.weight",
+                  "model.language_model.layers.45.mlp.shared_experts.up_proj.weight",
+                  "model.language_model.layers.9.mlp.experts.0.gate_proj.weight"},
+                 ap::Mix::lut325_6, true);
+    // MiniMax (module names: head, dense, shared-expert).
+    check_family("minimax", mm::kFamily,
+                 {"language_model.lm_head.weight", "language_model.model.layers.2.self_attn.o_proj.weight",
+                  "language_model.model.layers.5.mlp.shared_experts.down_proj.weight"},
+                 ap::Mix::lut6, false);
+}
+
+void test_head_agreement(const std::string& dir, const wei::Digest256& checkpoint) {
+    namespace fs = std::filesystem;
+    namespace glm = strix::glm::hybrid_rot_lut;
+    const std::string path_a = (fs::path(dir) / "agree_a.rotlut-pack").string();
+    const std::string path_b = (fs::path(dir) / "agree_b.rotlut-pack").string();
+    const std::string path_c = (fs::path(dir) / "agree_c.rotlut-pack").string();
+    (void)write_pack(path_a, checkpoint, {{"lm_head.weight", "head", 6U}});
+    fs::copy_file(path_a, path_b, fs::copy_options::overwrite_existing);  // identical bytes at a different mount path
+    (void)write_pack(path_c, checkpoint, {{"lm_head.weight", "head", 4U}});  // different content
+
+    const auto open_for = [&](const std::string& path, hy::Tier tier, hy::WideRoute wide = hy::WideRoute::off) {
+        hy::Request req;
+        req.pack = path;
+        req.checkpoint = checkpoint;
+        req.tier = tier;
+        req.wide = wide;
+        std::ostringstream log;
+        return hy::Overlay::open(glm::kFamily, req, "phase=load", log);
+    };
+    const hy::Overlay ov_a = open_for(path_a, hy::Tier::fast);
+    const hy::Overlay ov_b = open_for(path_b, hy::Tier::fast);
+    const hy::Overlay ov_c = open_for(path_c, hy::Tier::turbo);
+    check(ov_a.on() && ov_b.on() && ov_c.on(), "head agreement: test packs open");
+    check(ov_a.content_hex().size() == 64U && ov_a.content_hex() == ov_b.content_hex(),
+          "head agreement: identical bytes at different paths share the same 64-hex content digest");
+    check(ov_a.content_hex() != ov_c.content_hex(), "head agreement: different pack contents yield different digests");
+
+    // Path-independent describe() for pair hashing vs full describe() for --print-effective-config.
+    const auto res_a = hy::resolve(glm::kFamily,
+        [&](const char* k) -> const char* { return std::string_view(k) == hy::kPackEnv ? path_a.c_str() : nullptr; },
+        strix::profile::Name::fast, false);
+    const auto res_b = hy::resolve(glm::kFamily,
+        [&](const char* k) -> const char* { return std::string_view(k) == hy::kPackEnv ? path_b.c_str() : nullptr; },
+        strix::profile::Name::fast, false);
+    check(hy::describe(glm::kFamily, res_a, true) != hy::describe(glm::kFamily, res_b, true),
+          "head agreement: default describe includes mount path");
+    check(hy::describe(glm::kFamily, res_a, false) == hy::describe(glm::kFamily, res_b, false),
+          "head agreement: include_path=false omits mount path");
+
+    // Canonical post-load effective head identities.
+    const std::string id_a = hy::effective_head_identity(
+        true, true, ov_a.summary().tag, ov_a.content_hex(), hy::Role::head, hy::WideRoute::off, false);
+    const std::string id_b = hy::effective_head_identity(
+        true, true, ov_b.summary().tag, ov_b.content_hex(), hy::Role::head, hy::WideRoute::off, false);
+    const std::string id_c = hy::effective_head_identity(
+        true, true, ov_c.summary().tag, ov_c.content_hex(), hy::Role::head, hy::WideRoute::off, false);
+    const std::string id_draft = hy::effective_head_identity(
+        true, true, ov_a.summary().tag, ov_a.content_hex(), hy::Role::drafter, hy::WideRoute::off, false);
+    const std::string id_f16 = hy::effective_head_identity(
+        true, true, ov_a.summary().tag, ov_a.content_hex(), hy::Role::head, hy::WideRoute::f16, true);
+    const std::string id_f16_degraded = hy::effective_head_identity(
+        true, true, ov_a.summary().tag, ov_a.content_hex(), hy::Role::head, hy::WideRoute::f16, false);
+    const std::string id_declined = hy::effective_head_identity(
+        true, false, "", "", hy::Role::unknown, hy::WideRoute::off, false);
+    const std::string id_none = hy::effective_head_identity(
+        false, false, "", "", hy::Role::unknown, hy::WideRoute::off, false);
+
+    check(id_a == id_b, "head agreement: identical bytes at different paths have identical effective head identity");
+    check(id_a != id_c, "head agreement: different pack content produces distinct effective head identity");
+    check(id_a != id_draft, "head agreement: head vs drafter role produces distinct identity");
+    check(id_a != id_f16, "head agreement: resident wide=f16 differs from wide=off");
+    check(id_a == id_f16_degraded, "head agreement: wide=f16 without fp16 scratch reports effective wide=off");
+    check(id_declined == "declined" && id_none == "none", "head agreement: declined vs unrequested sentinel forms");
+
+    // Simulate two-rank exchange helper.
+    const auto run_pair = [](std::string_view r0, std::string_view r1) {
+        const auto d0 = hy::effective_head_digest(r0);
+        const auto d1 = hy::effective_head_digest(r1);
+        hy::agree_head_identity("test-engine", 0U, r0, [&](std::span<const std::byte>, std::span<std::byte> in) {
+            std::memcpy(in.data(), d1.bytes.data(), 32U);
+        });
+        hy::agree_head_identity("test-engine", 1U, r1, [&](std::span<const std::byte>, std::span<std::byte> in) {
+            std::memcpy(in.data(), d0.bytes.data(), 32U);
+        });
+    };
+    const auto refuses = [&](std::string_view r0, std::string_view r1, const std::string& label) {
+        bool threw = false;
+        try {
+            run_pair(r0, r1);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, label);
+    };
+    run_pair(id_none, id_none);
+    run_pair(id_a, id_b);  // same bytes at different mount paths: agrees
+    run_pair(id_declined, id_declined);  // both declined to incumbent: agrees
+    refuses(id_a, id_declined, "head agreement: refuses when rank 1 declines locally (OOM / SP4 / shape)");
+    refuses(id_declined, id_a, "head agreement: refuses when rank 0 declines locally");
+    refuses(id_a, id_none, "head agreement: refuses when only one rank requests a pack");
+    refuses(id_declined, id_none, "head agreement: refuses asymmetric request/decline vs unrequested");
+    refuses(id_a, id_c, "head agreement: refuses different pack content");
+    refuses(id_a, id_draft, "head agreement: refuses head vs drafter role mismatch");
+    refuses(id_a, id_f16, "head agreement: refuses wide=off vs wide=f16 mismatch");
+}
+
+void test_planned_device_bytes(const std::string& dir, const wei::Digest256& checkpoint) {
+    namespace fs = std::filesystem;
+    namespace ds = strix::ds41::hybrid_rot_lut;
+    const std::string path = (fs::path(dir) / "ds41_planned.rotlut-pack").string();
+    (void)write_pack(path, checkpoint, {{"output.weight", "head", 6U}});
+
+    // Probe must NOT mutate process_declines() when a pack declines (wrong checkpoint / missing file).
+    strix::profile::process_declines().clear();
+    {
+        hy::Request bad;
+        bad.pack = path;
+        bad.checkpoint = digest_of("wrong checkpoint for probe");
+        bad.tier = hy::Tier::fast;
+        const hy::Overlay declined = hy::Overlay::probe(ds::kFamily, bad);
+        check(!declined.on(), "planned device bytes: probe declines wrong checkpoint");
+        check(strix::profile::process_declines().snapshot().empty(),
+              "planned device bytes: probe leaves process_declines empty");
+        check(hy::planned_device_bytes(declined, 64U) == 0U,
+              "planned device bytes: declined overlay plans 0 device bytes");
+        check(!hy::head_shape_admitted(declined, 64U, 256U),
+              "planned device bytes: declined overlay does not admit head shape");
+    }
+
+    // Valid DS41 head pack: verify exact HybridDevice::device_bytes() formula (matrix + A8 codes/scales + optional FP16).
+    hy::Request req;
+    req.pack = path;
+    req.checkpoint = checkpoint;
+    req.tier = hy::Tier::fast;
+    const hy::Overlay ov = hy::Overlay::probe(ds::kFamily, req);
+    check(ov.on(), "planned device bytes: probe admits valid DS41 head pack");
+    const hy::AdmittedSite* head = ov.head();
+    check(head != nullptr && head->bound, "planned device bytes: head is bound");
+    if (head != nullptr) {
+        check(hy::head_shape_admitted(ov, head->rows, head->columns),
+              "planned device bytes: matching (vocab, hidden) admitted");
+        check(!hy::head_shape_admitted(ov, head->rows + 1U, head->columns),
+              "planned device bytes: mismatched vocab refused");
+        check(!hy::head_shape_admitted(ov, head->rows, head->columns + 256U),
+              "planned device bytes: mismatched hidden refused");
+
+        const std::uint64_t mat_whole = wei::rot_lut::resident_bytes(head->bits, head->columns, head->rows);
+        const std::uint64_t mat_half = wei::rot_lut::resident_bytes(head->bits, head->columns, head->rows / 2U);
+        const std::uint64_t a8_16 = 16ULL * (head->columns / 4U) * 4U + 16ULL * (head->columns / 256U) * 4U;
+        const std::uint64_t a8_64 = 64ULL * (head->columns / 4U) * 4U + 64ULL * (head->columns / 256U) * 4U;
+        check(hy::planned_device_bytes(ov, 16U) == mat_whole + a8_16,
+              "planned device bytes: whole head + A8 scratch (16 rows)");
+        check(hy::planned_device_bytes(ov, 64U) == mat_whole + a8_64,
+              "planned device bytes: whole head + A8 scratch (64 rows)");
+        check(hy::planned_device_bytes(ov, 128U) == mat_whole + a8_64,
+              "planned device bytes: A8 scratch caps at kIntegerRows (64)");
+        check(hy::planned_device_bytes(ov, 64U, hy::RowWindow{0U, head->rows / 2U}) == mat_half + a8_64,
+              "planned device bytes: windowed head counts window rows only");
+        check(hy::planned_device_bytes(ov, 64U, hy::RowWindow{head->rows, 1U}) == 0U,
+              "planned device bytes: out-of-range head window returns 0");
+        check(hy::planned_device_bytes(ov, 0U) == 0U, "planned device bytes: 0 max_rows returns 0");
+
+        // Wide FP16 input pack included only for wide == f16 && max_rows >= kWideFromRows.
+        hy::Request req_f16 = req;
+        req_f16.wide = hy::WideRoute::f16;
+        const hy::Overlay ov_f16 = hy::Overlay::probe(ds::kFamily, req_f16);
+        check(hy::planned_device_bytes(ov_f16, 16U) == mat_whole + a8_16,
+              "planned device bytes: wide=f16 below kWideFromRows omits FP16 scratch");
+        check(hy::planned_device_bytes(ov_f16, 64U) == mat_whole + a8_64 + 64ULL * head->columns * 2U,
+              "planned device bytes: wide=f16 at 64 rows includes FP16 scratch");
+    }
+
+    // Exact DS41 production geometry check (V=129280, K=5120, 6-bit G32 = 507,296,768 B resident matrix).
+    check(wei::rot_lut::resident_bytes(6U, 5120U, 129280U) == 507296768ULL,
+          "planned device bytes: DS41 6-bit whole head resident_bytes == 507,296,768 B");
+}
+
 int main() {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("strix-hybrid-rot-lut-" + std::to_string(std::random_device{}()));
@@ -890,6 +1470,10 @@ int main() {
         test_residency(dir.string(), checkpoint);
         test_routed(dir.string(), checkpoint);
         test_glm_routed_plan();
+        test_ds41_routed(dir.string(), checkpoint);
+        test_auto_plan_hybrid_roles(dir.string());
+        test_head_agreement(dir.string(), checkpoint);
+        test_planned_device_bytes(dir.string(), checkpoint);
     } catch (const std::exception& e) {
         ++failures;
         std::cerr << "FAIL: exception: " << e.what() << '\n';
