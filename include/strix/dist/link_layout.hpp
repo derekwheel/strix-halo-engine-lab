@@ -14,18 +14,26 @@
 
 namespace strix::dist {
 
+enum class LinkKind { none, usb4_host, rdma };
+
 struct LinkLayout {
-    unsigned cables = 0;          // distinct XDomains (one per cable) carrying host streams
+    unsigned cables = 0;          // distinct links (USB4 XDomains, or 1 for RDMA) carrying host streams
     unsigned host_per_cable = 0;  // host streams on every cable; 0 when the cables differ
     unsigned link_gbps = 0;       // common raw link rate in Gb/s; 0 when the streams differ or a rate is unknown
     bool direct = false;          // a GPU-direct device exchange is open beside the host streams
+    LinkKind kind = LinkKind::none;
     // Every field determined: a uniform layout a receipt can name.
-    [[nodiscard]] bool known() const noexcept { return cables != 0 && host_per_cable != 0 && link_gbps != 0; }
-    // "usb4-host-<cables>x<per cable>x<Gb/s>[+direct]"; "unknown" for a layout that is not uniform.
+    [[nodiscard]] bool known() const noexcept {
+        if (kind == LinkKind::rdma) return link_gbps != 0;
+        return cables != 0 && host_per_cable != 0 && link_gbps != 0;
+    }
+    // "usb4-host-<cables>x<per cable>x<Gb/s>[+direct]" or "rdma-host-<Gb/s>[+direct]"; "unknown" otherwise.
     [[nodiscard]] std::string key() const {
         if (!known()) return "unknown";
-        std::string k = "usb4-host-" + std::to_string(cables) + "x" + std::to_string(host_per_cable) + "x" +
-                        std::to_string(link_gbps);
+        std::string k = kind == LinkKind::rdma
+            ? "rdma-host-" + std::to_string(link_gbps)
+            : "usb4-host-" + std::to_string(cables) + "x" + std::to_string(host_per_cable) + "x" +
+                  std::to_string(link_gbps);
         if (direct) k += "+direct";
         return k;
     }
@@ -58,7 +66,14 @@ template <class Streams>
     layout.cables = static_cast<unsigned>(domains.size());
     layout.host_per_cable = even ? per_domain.front() : 0U;
     layout.link_gbps = static_cast<unsigned>(rate);
+    layout.kind = layout.host_per_cable != 0U && layout.link_gbps != 0U ? LinkKind::usb4_host : LinkKind::none;
     return layout;
+}
+
+// Classifies a negotiated RoCE v2 RDMA pair link by its port rate in integer Gb/s and GPU-direct state.
+[[nodiscard]] inline LinkLayout classify_rdma_link(unsigned link_gbps, bool direct) noexcept {
+    if (link_gbps == 0U) return {0U, 0U, 0U, direct, LinkKind::none};
+    return {1U, 1U, link_gbps, direct, LinkKind::rdma};
 }
 
 // Whether `layout` is one of the measured layouts (keys as spelled by LinkLayout::key()).

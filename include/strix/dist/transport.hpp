@@ -60,6 +60,8 @@ public:
         exchange(out, in);
     }
     [[nodiscard]] virtual std::string name() const = 0;
+    // Negotiated single-link rate in integer Gb/s when known by the backend (RDMA port rate); 0 otherwise.
+    [[nodiscard]] virtual unsigned link_gbps() const noexcept { return 0; }
     // Deadline for a pending control exchange. Zero declines detached
     // service, which needs periodic progress independently of backend work.
     [[nodiscard]] virtual std::chrono::milliseconds control_timeout() const noexcept { return {}; }
