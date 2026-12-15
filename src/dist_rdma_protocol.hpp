@@ -164,10 +164,11 @@ inline constexpr long kLargeDirectGrantWaitMs = 50L;
     return (slot_bytes == 0 || remaining <= slot_bytes) ? remaining : slot_bytes;
 }
 [[nodiscard]] constexpr std::size_t big_chunk_count(std::size_t bytes, std::size_t slot_bytes) noexcept {
-    return (bytes == 0 || slot_bytes == 0) ? 1U : (bytes + slot_bytes - 1U) / slot_bytes;
+    return (bytes == 0 || slot_bytes == 0) ? 1U : 1U + (bytes - 1U) / slot_bytes;
 }
 [[nodiscard]] constexpr bool is_valid_big_chunk(bool big_path, std::size_t received_bytes, std::size_t remaining,
-                                                std::size_t slot_bytes) noexcept {
+                                                std::size_t slot_bytes, bool continuation = false) noexcept {
+    if (continuation && !big_path) return false;
     if (received_bytes == remaining) return true;
     return big_path && slot_bytes > 0 && received_bytes == slot_bytes && received_bytes < remaining;
 }

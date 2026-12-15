@@ -579,10 +579,14 @@ void test_spin_direct_and_chunking() {
     expect(rp::big_chunk_bytes(k332, kSlot) == kSlot, "first chunk is full slot");
     expect(rp::big_chunk_bytes(k332 - kSlot, kSlot) == k332 - kSlot, "second chunk is remainder");
     expect(rp::big_chunk_count(kSlot * 2 + 1, kSlot) == 3U, "512 MiB + 1 is 3 chunks");
+    expect(rp::big_chunk_count(~std::size_t{0}, kSlot) == 1U + ((~std::size_t{0} - 1U) / kSlot),
+           "big_chunk_count does not overflow near SIZE_MAX");
 
     expect(rp::is_valid_big_chunk(true, kSlot, k332, kSlot), "full slot big-path chunk accepted");
-    expect(rp::is_valid_big_chunk(true, k332 - kSlot, k332 - kSlot, kSlot), "final remainder chunk accepted");
-    expect(rp::is_valid_big_chunk(false, k332, k332, kSlot), "single full-size direct write accepted");
+    expect(rp::is_valid_big_chunk(true, k332 - kSlot, k332 - kSlot, kSlot, true), "final big-path continuation accepted");
+    expect(rp::is_valid_big_chunk(false, k332, k332, kSlot, false), "single full-size direct write accepted");
+    expect(!rp::is_valid_big_chunk(false, k332 - kSlot, k332 - kSlot, kSlot, true),
+           "non-big-path continuation (window or direct) rejected mid-chunk");
     expect(!rp::is_valid_big_chunk(false, kSlot, k332, kSlot), "non-big-path short chunk rejected");
     expect(!rp::is_valid_big_chunk(true, kSlot - 1, k332, kSlot), "short non-final big chunk rejected");
     expect(!rp::is_valid_big_chunk(true, kSlot + 1, k332, kSlot), "oversized chunk rejected");
