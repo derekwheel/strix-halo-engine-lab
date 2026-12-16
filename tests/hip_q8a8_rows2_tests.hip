@@ -302,6 +302,26 @@ int main() {
         {2048U, 512U, 5120U, 1U, 8U, true}, {2048U, 512U, 16384U, 1U, 8U, true}, {2048U, 1024U, 4096U, 1U, 8U, true},
     };
     for (const auto& sh : probes) ok &= run(sh, true);
+    // Small-row wide shapes (<= 1024 rows, outputs > rows, single product): col_fast_rule selects rows-fast,
+    // while batched or tall shapes keep column-fast.
+    const Shape small_wide[] = {
+        {1280U, 16384U, 1024U, 1U, 8U, true},
+        {4096U, 5120U, 1024U, 1U, 8U, true},
+        {4096U, 1024U, 1024U, 8U, 8U, true},
+    };
+    for (const auto& sh : small_wide) {
+        q8::View v{};
+        v.in = sh.in;
+        v.count = sh.outputs;
+        v.rows = sh.rows;
+        v.batch = sh.batch;
+        const bool expect_colfast = sh.batch > 1U || sh.rows > 1024U || sh.outputs <= sh.rows;
+        if (q8::col_fast_rule(v) != expect_colfast) {
+            std::fprintf(stderr, "FAIL col_fast_rule in=%u outputs=%u rows=%u batch=%u\n", sh.in, sh.outputs, sh.rows, sh.batch);
+            ok = false;
+        }
+        ok &= run(sh, true);
+    }
     std::printf("%s\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }
