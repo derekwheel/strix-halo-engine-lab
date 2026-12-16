@@ -3880,7 +3880,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 const auto ring_write_bulk = [&](std::uint32_t sg, const float* kv, const std::uint64_t* pos, const attn::RopeRow* rope,
                                                  std::uint32_t n) {
                     const std::uint32_t cap = seq_capacity(sg);
-                    const std::uint32_t step = split ? std::max(1U, cap / 2U) : cap;  // split windows span 2x global positions
+                    const std::uint32_t step = !split ? cap : (cap >= 2U * W ? (cap / (2U * W)) * W : (cap > W ? cap - W : 1U));  // window-aligned in split mode so global span < cap
                     const float* norm = m.devf(p + "attn_kv_a_norm.weight");
                     for (std::uint32_t off = 0; off < n; off += step) {
                         const std::uint32_t take = std::min(step, n - off);

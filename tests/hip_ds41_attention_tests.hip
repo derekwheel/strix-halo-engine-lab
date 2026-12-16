@@ -1273,7 +1273,7 @@ void bulk_window_and_compress() {
     Dev<std::uint16_t> dwk(wk);
 
     // 2. enqueue_window_write_bulk vs per-window enqueue_window_write (300 rows > kMaxCallRows, alternating 8-row
-    //    split windows starting at pos0 = 400 so ring slots wrap around capacity = 512).
+    //    split windows starting at pos0 = 750 so ring slots wrap around capacity = 1024).
     {
         const unsigned rows = 300U, cap = 1024U;
         std::vector<std::uint64_t> pos(rows);
@@ -1303,7 +1303,8 @@ void bulk_window_and_compress() {
         {2U, 301U, 0ULL,  true,  1U, "compress_bulk ratio=2 301 split rows (odd, pending carry)"},
         {2U, 300U, 17ULL, false, 1U, "compress_bulk ratio=2 300 consecutive rows odd pos0 (carry in + out)"},
     };
-    g::set_compress_fast(1);
+    for (const int fast : {1, 0}) {
+    g::set_compress_fast(fast);
     for (const auto& tc : cases) {
         std::vector<std::uint64_t> pos(tc.rows);
         for (unsigned i = 0; i < tc.rows; ++i)
@@ -1363,8 +1364,9 @@ void bulk_window_and_compress() {
             expect(ref_sv == got_sv && got_sv[0] == tc.expect_valid, std::string(tc.name) + ": state_valid_out");
         }
     }
+    }
     g::set_compress_fast(-1);
-    std::printf("bulk window_write and compress == per-window calls (ratio 1 & 2, even/odd, wrap, carry)\n");
+    std::printf("bulk window_write and compress == per-window calls (ratio 1 & 2, fast 0 & 1, even/odd, wrap, carry)\n");
 }
 
 }  // namespace
