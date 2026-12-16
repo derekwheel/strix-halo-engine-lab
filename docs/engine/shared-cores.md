@@ -87,8 +87,9 @@ as `kStageA` (`STRIX_F16_Q8A8_STAGE_A`), `kStageA | kRows2` and `kRows4` (`STRIX
 stage) on 128-row CTAs (55,296 bytes of LDS, 208-228 VGPRs, no scratch), and `kColFast`
 (`STRIX_F16_Q8A8_COLFAST`, with the A stage) for the column-fast grid: all EXACT schedule switches
 (`strix-hip-q8a8-rows2-tests` gates every form bitwise against the one-row-tile form and times the Hy4 shapes). The
-default rule is `kRows4` with `kHold` on the column-fast grid (`STRIX_F16_Q8A8_ROWS4`, `STRIX_F16_Q8A8_STAGE_HOLD` and
-`STRIX_F16_Q8A8_COLFAST` default on; each at `0` drops its bit and all three at `0` restore the one-row-tile form);
+default rule is `kRows4` with `kHold` on the auto grid (column-fast by default, rows-fast on small-row wide
+single-product launches; `STRIX_F16_Q8A8_ROWS4`, `STRIX_F16_Q8A8_STAGE_HOLD` and `STRIX_F16_Q8A8_COLFAST` default on,
+each at `0` drops its bit and all three at `0` restore the one-row-tile form);
 `STRIX_F16_Q8A8_COLFAST_AUTO` defaults on unless `STRIX_F16_Q8A8_COLFAST` is explicitly set;
 `STRIX_F16_Q8A8_ROWS2`, `STRIX_F16_Q8A8_STAGE_A` alone and `STRIX_F16_Q8A8_STAGE32` stay opt-in. The A-stage forms are LDS-bound at two CTAs per work group; the core's 32-k stage
 (`StorageA<TC, rows, 32>`, a `ColsStageHalf` policy) holds two k units per stage instead of four, so each thread stages
